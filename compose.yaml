@@ -8,6 +8,8 @@ services:
     environment:
       SRA_ROVO_URL: "${SRA_ROVO_URL:-}"
       SRA_BEDROCK_URL: "${SRA_BEDROCK_URL:-}"
+      SRA_CISO_URL: "${SRA_CISO_URL:-}"
+      SRA_GUARDIAN_URL: "${SRA_GUARDIAN_URL:-}"
     ports:
       - "127.0.0.1:${SRA_PORT:-28765}:8765"
     cap_drop: [ALL]
@@ -43,6 +45,8 @@ services:
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       ALL_PROXY: ""
+      LANGSMITH_TRACING: "false"
+      LANGCHAIN_TRACING_V2: "false"
       SRA_ROVO_URL: "${SRA_ROVO_URL:-}"
       SRA_ROVO_TLS_NAME: "${SRA_ROVO_TLS_NAME:-}"
       SRA_ROVO_ALLOW_LOCAL_HTTP: "${SRA_ROVO_ALLOW_LOCAL_HTTP:-0}"
@@ -63,6 +67,12 @@ services:
       SRA_BEDROCK_STS_FILE: "${SRA_BEDROCK_STS_FILE:-}"
       SRA_BEDROCK_SIGN_REGION: "${SRA_BEDROCK_SIGN_REGION:-}"
       SRA_PRIVATE_CA_FILE: "${SRA_PRIVATE_CA_FILE:-}"
+      SRA_CISO_URL: "${SRA_CISO_URL:-}"
+      SRA_CISO_TLS_NAME: "${SRA_CISO_TLS_NAME:-}"
+      SRA_CISO_TOKEN_FILE: "${SRA_CISO_TOKEN_FILE:-}"
+      SRA_GUARDIAN_URL: "${SRA_GUARDIAN_URL:-}"
+      SRA_GUARDIAN_TLS_NAME: "${SRA_GUARDIAN_TLS_NAME:-}"
+      SRA_GUARDIAN_TOKEN_FILE: "${SRA_GUARDIAN_TOKEN_FILE:-}"
     network_mode: service:network_guard
     depends_on:
       network_guard:

@@ -92,6 +92,11 @@ def project(case, csrf, pipeline, message="", error=False):
         text = {"new": "Run SRA", "failed": "Run again", "uncertain": "Check for the existing Confluence page"}[status]
         out += [f'<form class="fields" method="post" action="/case/{case["id"]}/run">',
                 hidden("csrf",csrf), button(text), "</form>"]
+    if job.get("tools"):
+        out.append('<h3>Assessment tools</h3><div class="table-wrap"><table><thead><tr><th>Tool</th><th>Result</th><th>Records</th></tr></thead><tbody>')
+        for tool in job["tools"]:
+            out.append(f'<tr><td>{esc(tool["name"])}</td><td>{esc(tool["state"])}<br><small>{esc(tool["detail"])}</small></td><td>{tool["count"]}</td></tr>')
+        out.append('</tbody></table></div>')
     if job["events"]:
         out.append('<h3>Activity</h3><ol class="clean-list">')
         for item in reversed(job["events"]):

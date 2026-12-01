@@ -9,10 +9,13 @@ from .assessment import evidence_location, plan
 from .catalog import control_id
 from .core import SRAError, create_case, field, need, now
 from .private import SECRET, require_clean
+from .tool_evidence import AssessmentTools
+from .threat_designer import run as run_threat_designer
 
 DEFAULT_CONTROLS = "AC-2 AC-6 IA-2 IA-5 AU-2 AU-6 CM-3 CM-6 CP-9 IR-4 RA-5 SA-9 SC-7 SC-8 SC-28 SI-4"
-ACTIVE = {"queued", "reading", "assessing", "writing"}
+ACTIVE = {"queued", "reading", "tools", "assessing", "writing"}
 LABELS = {"queued": "Queued", "reading": "Reading Confluence", "assessing": "Checking evidence in Bedrock",
+          "tools": "Collecting independent assessment evidence",
           "writing": "Writing report to Confluence", "ready": "Report ready locally", "published": "Report in Confluence",
           "failed": "Needs attention", "uncertain": "Write-back needs reconciliation", "new": "Ready to start"}
 
@@ -107,7 +110,7 @@ def markdown(value):
     return re.sub(r"([\\\x60*_{\[\]()!|$~])", r"\\\1", text)
 
 
-def render(case, pages, results, catalog, org_controls, omissions, windows):
+def render(case, pages, results, catalog, org_controls, omissions, windows, tools=()):
     gaps = [row for row in results if row["status"] == "gap"]
     unknowns = [row for row in results if row["status"] == "unknown"]
     conflicts = [row for row in results if row["status"] == "conflict"]
@@ -177,6 +180,19 @@ def render(case, pages, results, catalog, org_controls, omissions, windows):
     for row in results:
         refs = ", ".join(evidence_location(row, windows, key) for key in ("evidence", "other_evidence") if row.get(key))
         out.append(f"| {row['control']} | {states[row['status']]} | {refs or '—'} |")
+
+    def tool_records(record):
+        lines = [f"### {record['name']}", ""]
+        for item in record["findings"]:
+            parts = [item["reference"], item["title"], item["detail"]]
+            if item["action"]:
+                parts.append("Suggested action: " + item["action"])
+            lines.append("- " + " · ".join(markdown(part) for part in parts if part))
+        return [*lines, ""]
+
+    for record in tools:
+        if record["name"] != "AWS Threat Designer" and record["findings"]:
+            out += ["", *tool_records(record)]
     out += ["", "## 6. Threat Model", ""]
     for i, gap in enumerate(gaps, 1):
         out += [f"- **TM{i} / {gap['control']}** {markdown(gap['scenario'] or gap['impact'])} "
@@ -184,16 +200,24 @@ def render(case, pages, results, catalog, org_controls, omissions, windows):
                 f"Detection: {markdown(gap['detection'] or 'To establish')}. Evidence: {gap['evidence']}."]
     if not gaps:
         out.append("No supported threat scenario was generated from the selected evidence.")
+    for record in tools:
+        if record["name"] == "AWS Threat Designer" and record["findings"]:
+            out += ["", *tool_records(record)]
     out += ["", "## 7. References", "", "Excerpt locations use line numbers from the locally extracted page text.", ""]
     for page in pages:
         out.append(f"- **{page['key']}** {markdown(page['title'])} · page {page['source_id']} · revision {page['source_version']} · {page['source']}")
+    if tools:
+        out += ["", "### Assessment tools", "", "| Tool | Result | Run or record | Details |", "| --- | --- | --- | --- |"]
+        for record in tools:
+            out.append(f"| {record['name']} | {record['state']} | {markdown(record['reference']) or '—'} | {markdown(record['detail'])} |")
     return "\n".join(out) + "\n"
 
 
 class Pipeline:
-    def __init__(self, store, catalog, rovo, bedrock, *, parent="", read_children=True):
+    def __init__(self, store, catalog, rovo, bedrock, *, parent="", read_children=True, tools=None):
         self.store, self.catalog, self.rovo, self.bedrock = store, catalog, rovo, bedrock
         self.parent, self.read_children = parent, read_children
+        self.tools = tools or AssessmentTools.configured()
         self.controls, self.org_controls = scope_controls(catalog)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.lock = threading.Lock()
@@ -275,8 +299,12 @@ class Pipeline:
                 omissions.append("Restricted pages were excluded from inference and report references.")
             batches, windows = plan(self.catalog, self.controls, approved)
             need(bool(batches), "No usable current-state excerpts remain in the approved project documents.")
+            self.update(cid, "tools", "Checking the independent SRA tools linked to this Confluence project.")
+            tools = self.tools.collect(root["source_id"], threat_runner=lambda diagram: run_threat_designer(self.bedrock, diagram))
+            tool_status = [{"name": row["name"], "state": row["state"], "detail": row["detail"],
+                            "count": len(row["findings"])} for row in tools]
             self.update(cid, "assessing", "Comparing selected NIST controls with bounded project excerpts.",
-                        source_count=len(approved))
+                        source_count=len(approved), tools=tool_status)
             checks, failures, selected = [], [], set()
             for controls, material in batches:
                 codes = [item["id"] for item in controls]
@@ -292,7 +320,7 @@ class Pipeline:
                 raise SRAError("Bedrock did not complete any assessment batch. " + failures[0])
             if len(selected) < len(windows):
                 omissions.append(f"Reviewed {len(selected)} of {len(windows)} eligible excerpts selected for the controls in scope.")
-            report = render(case, approved, checks, self.catalog, self.org_controls, omissions, windows)
+            report = render(case, approved, checks, self.catalog, self.org_controls, omissions, windows, tools)
             fields = {"report": report, "space_id": space_id(root), "root_id": root["source_id"],
                       "gap_count": sum(r["status"] == "gap" for r in checks),
                       "unknown_count": sum(r["status"] in ("unknown", "conflict") for r in checks)}

@@ -5,7 +5,8 @@ python - <<'PY' > /tmp/sra-egress.nft
 import os
 from urllib.parse import urlsplit
 rules = []
-for key, pin in (("SRA_ROVO_URL", "172.30.231.10"), ("SRA_BEDROCK_URL", "172.30.231.11")):
+for key, pin in (("SRA_ROVO_URL", "172.30.231.10"), ("SRA_BEDROCK_URL", "172.30.231.11"),
+                 ("SRA_CISO_URL", "172.30.231.12"), ("SRA_GUARDIAN_URL", "172.30.231.13")):
     value = os.environ.get(key, "").strip()
     if value:
         uri = urlsplit(value)

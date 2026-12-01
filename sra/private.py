@@ -11,7 +11,7 @@ import re
 import socket
 import ssl
 from pathlib import Path
-from urllib.parse import quote, parse_qs, urlsplit
+from urllib.parse import quote, parse_qs, urlencode, urlsplit
 
 from .connectors import plain_text
 from .core import SRAError, need
@@ -19,6 +19,8 @@ from .core import SRAError, need
 NETWORK = ipaddress.ip_network("172.30.231.0/24")
 ROVO_PIN = "172.30.231.10"
 BEDROCK_PIN = "172.30.231.11"
+CISO_PIN = "172.30.231.12"
+GUARDIAN_PIN = "172.30.231.13"
 MAX_RESPONSE = 3_000_000
 SECRET = re.compile(
     r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|"
@@ -99,10 +101,13 @@ class Endpoint:
         return cls(url, pin, tls_name=os.environ.get(prefix + "_TLS_NAME", ""),
                    ca=mounted_ca(), allow_private_http=os.environ.get(prefix + "_ALLOW_LOCAL_HTTP") == "1")
 
-    def request(self, *, payload, extra_headers=None, path=None, response_id=None, timeout=35):
+    def request(self, *, payload=None, extra_headers=None, path=None, response_id=None, timeout=35, method="POST", query=None):
         target = path or self.path
         need(target.startswith("/") and not target.startswith("//") and
              not any(char in target for char in "\r\n?#"), "Only a fixed relative connector route can be called.")
+        need(method in {"GET", "POST"} and (method == "POST" or payload is None), "Invalid connector request method.")
+        if query:
+            target += "?" + urlencode(query)
         conn = http.client.HTTPConnection(self.pin, self.port, timeout=timeout)
         headers = {"Host": self.authority, "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream", "Connection": "close"}
@@ -115,8 +120,8 @@ class Endpoint:
                 except Exception:
                     raw.close()
                     raise
-            conn.request("POST", target, json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
-                         headers=headers)
+            body = None if payload is None else json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+            conn.request(method, target, body, headers=headers)
             response = conn.getresponse()
             need(200 <= response.status < 300, f"Private connector returned HTTP {response.status}.")
             info = dict(response.headers.items())

@@ -35,6 +35,8 @@ With both connectors configured, the workbench reads the project page and up to 
 
 The bundled NIST 5.2.0 catalog and assessment procedures are public reference material. The default policy selects a 16-control pilot subset. Use `SRA_CONTROL_IDS` to select the approved organisational scope.
 
+The assessment can also collect CISO Assistant risk records, Guardian Agent evidence, an AWS Well-Architected Review export, and a native AWS Threat Designer threat model. Each project's report records which tools ran and which inputs were imported. See the [tool setup guide](docs/assessment-tools.md).
+
 ## Run checks
 
 ```sh

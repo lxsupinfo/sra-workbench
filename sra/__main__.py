@@ -37,7 +37,7 @@ def ensure_access_code(directory):
 
 
 class Workbench:
-    def __init__(self, db, *, rovo=None, bedrock=None, parent=None):
+    def __init__(self, db, *, rovo=None, bedrock=None, parent=None, tools=None):
         self.catalog = Catalog()
         self.store = Store(db)
         self.csrf = secrets.token_urlsafe(32)
@@ -47,6 +47,7 @@ class Workbench:
             self.store, self.catalog, rovo or Rovo.configured(), bedrock or Bedrock.configured(),
             parent=os.environ.get("SRA_ROVO_WRITE_PARENT", "") if parent is None else parent,
             read_children=os.environ.get("SRA_ROVO_READ_CHILDREN", "1") == "1",
+            tools=tools,
         )
 
     def create_project(self, data):

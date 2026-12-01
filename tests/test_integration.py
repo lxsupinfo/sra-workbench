@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -8,6 +9,7 @@ from sra.__main__ import Workbench
 from sra.automation import validate
 from sra.core import SRAError
 from sra.private import Bedrock, Rovo
+from sra.tool_evidence import AssessmentTools
 
 
 QUOTE = "A role-change event was recorded but no SIEM alert arrived."
@@ -29,7 +31,7 @@ class FlowTest(unittest.TestCase):
             time.sleep(.01)
         self.fail("The assessment did not reach a terminal stage.")
 
-    def run_case(self, temp, *, stop_write=False, failed_batch="", write_parent="99"):
+    def run_case(self, temp, *, stop_write=False, failed_batch="", write_parent="99", tools=None):
         source = document("42", text=QUOTE + "\npassword=synthetic-test-credential")
         rovo = Mock()
         rovo.page_id.side_effect = lambda value: value
@@ -58,7 +60,7 @@ class FlowTest(unittest.TestCase):
             return {"assessments": [{"control": key, "status": "unknown"} for key in ids]
                     + [row for row in examples if row["control"] in ids]}
         model.assess_documents.side_effect = assess
-        app = Workbench(Path(temp) / "app.sqlite", rovo=rovo, bedrock=model, parent=write_parent)
+        app = Workbench(Path(temp) / "app.sqlite", rovo=rovo, bedrock=model, parent=write_parent, tools=tools)
         self.addCleanup(app.flow.pool.shutdown)
         data = {"name": "Synthetic supplier project", "type": "new", "root": "42", "nonce": "1234567812345678"}
         case = app.create_project(data)
@@ -117,6 +119,23 @@ class FlowTest(unittest.TestCase):
             self.assertEqual("published", job["stage"])
             self.assertEqual("42", job["write_parent_id"])
             self.assertEqual("42", rovo.create_report.call_args.args[2]["source_id"])
+
+    def test_report_combines_tool_findings_without_sending_them_to_control_model(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            root = Path(temp)
+            evidence = root / "evidence" / "42"
+            evidence.mkdir(parents=True)
+            (evidence / "threat-designer.json").write_text(json.dumps({
+                "id": "td-synthetic", "threat_list": {"threats": [{"name": "Synthetic backup integrity risk", "mitigations": [
+                    "Run an integrity check after recovery."]}]} }), encoding="utf-8")
+            app, cid, rovo, model, _ = self.run_case(temp, tools=AssessmentTools(root))
+            job = self.wait(app, cid)
+            self.assertEqual("published", job["stage"])
+            self.assertIn("Synthetic backup integrity risk", job["report"])
+            self.assertIn("| AWS Threat Designer | imported |", job["report"])
+            self.assertEqual("imported", job["tools"][3]["state"])
+            self.assertNotIn("Synthetic backup integrity risk", str(model.assess_documents.call_args_list))
+            self.assertIn("Run an integrity check after recovery.", rovo.create_report.call_args.args[1])
 
     def test_a_prior_design_cannot_be_used_as_current_evidence(self):
         result = validate({"assessments": [
