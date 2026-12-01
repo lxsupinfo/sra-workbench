@@ -169,17 +169,18 @@ class AssessmentTools:
         value = read_document(self.directory, self.directory / "evidence" / project / filename)
         return convert(value) if value is not None else None
 
-    def collect(self, project, *, threat_runner=None, wa_runner=None):
+    def project_mapping(self, project):
         need(isinstance(project, str) and bool(re.fullmatch(r"\d{1,30}", project)), "Invalid Confluence project ID.")
+        mappings = read_document(self.directory, self.directory / "projects.json") or {}
+        entry = mappings.get(project, {})
+        need(isinstance(entry, dict), "Invalid project tool mapping.")
+        return entry
 
-        def mapping():
-            mappings = read_document(self.directory, self.directory / "projects.json") or {}
-            entry = mappings.get(project, {})
-            need(isinstance(entry, dict), "Invalid project tool mapping.")
-            return entry
+    def collect(self, project, *, threat_runner=None, wa_runner=None, mapping=None):
+        entry = self.project_mapping(project) if mapping is None else mapping
 
         def threat():
-            if mapping().get("threat_designer") != "native":
+            if entry.get("threat_designer") != "native":
                 return self.artifact(project, "threat-designer.json", threat_designer)
             need(threat_runner is not None, "Native Threat Designer needs the configured Bedrock runner.")
             goal = self.directory / "evidence" / project / "architecture.png"
@@ -197,15 +198,15 @@ class AssessmentTools:
 
         def well():
             nonlocal wa_ledger
-            if mapping().get("well_architected") != "security":
+            if entry.get("well_architected") != "security":
                 return self.artifact(project, "aws-well-architected-review.json", well_architected)
             need(wa_runner is not None, "Live AWS Well-Architected review is not available.")
             result = wa_runner()
             wa_ledger = result["ledger"]
             return result["state"], result["reference"], result["detail"], result["findings"]
 
-        operations = (lambda: self.mapped("ciso", mapping().get("ciso_assessment")),
-                      lambda: self.mapped("guardian", mapping().get("guardian_project")),
+        operations = (lambda: self.mapped("ciso", entry.get("ciso_assessment")),
+                      lambda: self.mapped("guardian", entry.get("guardian_project")),
                       well,
                       threat)
         records = []

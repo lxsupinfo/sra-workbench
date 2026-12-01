@@ -1,22 +1,24 @@
 import hashlib
-import html
 import os
-import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from .assessment import PROFILE_FIELDS, evidence_location, plan, project_profile
+from .assessment import plan, project_profile
+from .assurance import build_risks, review_claims
 from .catalog import control_id
 from .core import SRAError, create_case, field, need, now
+from .evidence_sources import collect_pages, space_id
 from .private import SECRET, require_clean
+from .report import appendix, missing_requests, render
 from .tool_evidence import AssessmentTools
 from .threat_designer import run as run_threat_designer
-from .wa_review import PUBLIC_BASE, aws_reader, run as run_wa_review
+from .wa_review import aws_reader, run as run_wa_review
 
 DEFAULT_CONTROLS = "AC-2 AC-6 IA-2 IA-5 AU-2 AU-6 CM-3 CM-6 CP-9 IR-4 RA-5 SA-9 SC-7 SC-8 SC-28 SI-4"
-ACTIVE = {"queued", "reading", "tools", "assessing", "writing"}
+ACTIVE = {"queued", "reading", "tools", "assessing", "verifying", "writing"}
 LABELS = {"queued": "Queued", "reading": "Reading Confluence", "assessing": "Checking evidence in Bedrock",
-          "tools": "Collecting independent assessment evidence",
+          "tools": "Collecting independent assessment evidence", "verifying": "Verifying assessment claims",
+          "review-needed": "Report held for verification",
           "writing": "Writing report to Confluence", "ready": "Report ready locally", "published": "Report in Confluence",
           "failed": "Needs attention", "uncertain": "Write-back needs reconciliation", "new": "Ready to start"}
 
@@ -47,10 +49,6 @@ def scope_controls(catalog):
     need(1 <= len(codes) <= 40 and all(code in catalog.controls and not catalog.controls[code]["withdrawn"] for code in codes),
          "Configure between one and forty valid, current NIST control IDs.")
     return codes, bool(configured)
-
-
-def space_id(page):
-    return page.get("space_id") or page.get("space_key", "")
 
 
 def controls_without_evidence(ids, request):
@@ -85,9 +83,10 @@ def validate(rows, ids, allowed):
         record = {"control": control, "status": "unknown",
                   "verification": safe("verification") or "Confirm the control with configuration, a test result or an owner attestation."}
         if current and observation:
-            if status == "observed" or (status == "gap" and impact and fix and safe("verification")):
+            if status in ("observed", "inherited", "not-applicable") or (status == "gap" and impact and fix and safe("verification")):
                 record.update(current, status=status, observation=observation, impact=impact, fix=fix,
-                              scenario=safe("scenario"), preconditions=safe("preconditions"), detection=safe("detection"))
+                              scenario=safe("scenario"), preconditions=safe("preconditions"), detection=safe("detection"),
+                              decision_topic=safe("decision_topic", 100))
             elif status == "conflict":
                 other = citation("other_evidence", "other_quote", "current")
                 if other and other["other_quote"] != current["quote"]:
@@ -100,165 +99,6 @@ def validate(rows, ids, allowed):
     need(bool(seen), "Bedrock returned no assessment for the requested controls.")
     return [seen.get(key) or {"control": key, "status": "unknown",
                              "verification": "Obtain evidence specific to the scoped assessment objective."} for key in ids]
-
-
-def markdown(value):
-    text = str(value).replace("\n", " ").replace("\r", " ")
-    if SECRET.search(text):
-        return "[withheld by the local sensitive-pattern filter]"
-    text = re.sub(r"(?i)https?://\S+", "[external reference omitted]", text)
-    text = html.escape(text, quote=False)
-    return re.sub(r"([\\\x60*_{\[\]()!|$~])", r"\\\1", text)
-
-
-def render(case, pages, results, catalog, org_controls, omissions, windows, tools=(), profile=None):
-    gaps = [row for row in results if row["status"] == "gap"]
-    unknowns = [row for row in results if row["status"] == "unknown"]
-    conflicts = [row for row in results if row["status"] == "conflict"]
-    observed = [row for row in results if row["status"] == "observed"]
-
-    def cited(row, ref="evidence", quote="quote"):
-        return f"{evidence_location(row, windows, ref)} — “{markdown(row[quote])}”"
-
-    profile = profile or {}
-
-    def profile_line(key):
-        label = PROFILE_FIELDS[key]
-        row = profile.get(key)
-        if row:
-            return f"- **{label}** · {markdown(row['value'])} ({row['location']})"
-        return f"- **{label}** · Awaiting source evidence."
-
-    marker = "SRA report reference " + case["id"]
-    out = [f"# {markdown(case['title'])} — Security Risk Assessment", "",
-           f"**Automated SRA draft. Security opinion and risk acceptance pending.** {marker}", "",
-           "## 1. Executive Summary", "",
-           f"Reviewed {len(pages)} project or baseline pages against {len(results)} selected NIST controls. "
-           f"Recorded {len(gaps)} candidate gaps, {len(observed)} documented observations and "
-           f"{len(unknowns) + len(conflicts)} controls awaiting confirmation ({len(conflicts)} with conflicting evidence).",
-           "", f"Assessment objective: Evaluate the security posture of {markdown(case['title'])} for the documented use case.",
-           "- **Security opinion** · Pending authorised review.",
-           "- **Overall residual risk** · Pending application of the approved risk matrix to implemented controls.",
-           "- **Key decision** · Review the documented issues and evidence requests before deciding on approval.",
-           *(f"- **Main risk driver** · {markdown(row['observation'])}" for row in gaps[:3]),
-           "- **Required conditions** · Proposed closure criteria are listed below. Security approval and gating decisions are pending.", "",
-           "### 1.1 Actions Table", "",
-           "| ID | Related risk / scenario | Required outcome | Owner | Due date | Acceptance evidence | Status |",
-           "| --- | --- | --- | --- | --- | --- | --- |"]
-    independent = [finding for tool in tools for finding in tool["findings"] if finding.get("verification")]
-    duplicated = set()
-    for i, gap in enumerate(gaps, 1):
-        related = [f"R{i}", f"TM{i}", gap["control"]]
-        for index, item in enumerate(independent):
-            if item["action"] == gap["fix"] and item["verification"] == gap["verification"]:
-                related.append(markdown(item["reference"]))
-                duplicated.add(index)
-        out.append(f"| A{i} | {', '.join(related)} | {markdown(gap['fix'])} | To confirm | To confirm | {markdown(gap['verification'])} | Proposed |")
-    separate = [item for index, item in enumerate(independent) if index not in duplicated]
-    for index, item in enumerate(separate, len(gaps) + 1):
-        out.append(f"| A{index} | {markdown(item['reference'])} | {markdown(item['action'])} | To confirm | To confirm | {markdown(item['verification'])} | Proposed |")
-    if not gaps and not independent:
-        out.append("| — | — | No sufficiently supported candidate gap in the sampled evidence | — | — | — | — |")
-    out += ["", "## 2. Scope and Boundaries", "",
-            "Assessment type: " + ("Architecture change" if case["type"] == "change" else "New project") + ".",
-            f"Control reference: NIST SP 800-53 / 800-53A {catalog.version}. Selection: " +
-            ("configured organization controls." if org_controls else "pilot subset; remaining catalog entries were outside this run."),
-            "", "### 2.1 In Scope", "", profile_line("purpose"), profile_line("deployment"),
-            *[f"- {page['key']} {markdown(page['title'])} · revision {page['source_version']} · {page['role']}" for page in pages],
-            *[f"- {markdown(note)}" for note in omissions],
-            "", "### 2.2 Out of Scope", "", profile_line("exclusions"),
-            "- Review coverage is bounded by the approved source pages, mapped tool records and selected controls.",
-            "", "### 2.3 Assessment Validity and Re-assessment Triggers", "", profile_line("review"),
-            "- Re-assess material changes to integrations, data classification, trust boundaries, operating environment or the controls on which this decision depends.",
-            "", "## 3. System Overview", "",
-            *[profile_line(key) for key in ("architecture", "actors", "data", "authentication", "network", "monitoring")]]
-    for row in observed:
-        out.append(f"- **{row['control']}** {markdown(row['observation'])} · {cited(row)}")
-    if case["type"] == "change":
-        out += ["", "### Documented architecture changes", ""]
-        changes = [row for row in results if row.get("change")]
-        for row in changes:
-            out += [f"- **{row['control']}** {markdown(row['change'])}",
-                    f"  - Prior: {cited(row, 'prior_evidence', 'prior_quote')}",
-                    f"  - Current: {cited(row)}"]
-        if not changes:
-            out.append("The assessment could not verify a control-relevant change from paired prior and current excerpts.")
-    out += ["", "## 4. Risk Summary", "", "| ID | Risk event | Business impact | Inherent risk | Key mitigations | Residual risk |",
-            "| --- | --- | --- | --- | --- | --- |"]
-    for i, gap in enumerate(gaps, 1):
-        out.append(f"| R{i} | {markdown(gap['scenario'] or gap['observation'])} | {markdown(gap['impact'])} | Pending | Proposed A{i} · {gap['control']} · TM{i} | Pending |")
-    if not gaps:
-        out.append("| — | No risk statement supported by the sampled sources | — | Pending | — | Pending |")
-    out += ["", "## 5. Control Gaps", ""]
-    for i, gap in enumerate(gaps, 1):
-        out += [f"### {gap['control']} · R{i}", "", markdown(gap["observation"]), "",
-                f"Evidence: {cited(gap)}", "", f"Recommendation: {markdown(gap['fix'])}", "",
-                f"Verify closure: {markdown(gap['verification'])}", ""]
-    if conflicts:
-        out += ["### Conflicting evidence", ""]
-        for row in conflicts:
-            out += [f"- **{row['control']}** {markdown(row['observation'])}",
-                    f"  - {cited(row)}", f"  - {cited(row, 'other_evidence', 'other_quote')}",
-                    f"  - To resolve: {markdown(row['verification'])}", ""]
-    out += ["### Evidence still needed", ""]
-    out += [f"- **{row['control']}** {markdown(row['verification'])}" for row in unknowns]
-    if not unknowns:
-        out.append("No additional evidence requests were recorded in this run.")
-    states = {"gap": "Candidate gap", "observed": "Documented observation",
-              "unknown": "Evidence needed", "conflict": "Conflicting evidence"}
-    gap_actions = {row["control"]: f"A{index}" for index, row in enumerate(gaps, 1)}
-    out += ["", "### NIST control assessment", "", "| Control and assessment question | Current state | Gap / finding | Recommendation | Evidence |",
-            "| --- | --- | --- | --- | --- |"]
-    for row in results:
-        refs = ", ".join(evidence_location(row, windows, key) for key in ("evidence", "other_evidence") if row.get(key))
-        entry = catalog.controls[row["control"]]
-        heading = f"{row['control']} · {markdown(entry['title'])}"
-        reference = gap_actions.get(row["control"], "Confirm evidence" if row["status"] in ("unknown", "conflict") else "—")
-        text = markdown(row.get("observation", "")) or "—"
-        out.append(f"| {heading} | {states[row['status']]} | {text} | {reference} | {refs or '—'} |")
-
-    def tool_records(record):
-        lines = [f"### {record['name']}", ""]
-        for item in record["findings"]:
-            parts = [item["reference"], item["title"], item["detail"]]
-            if item["action"]:
-                parts.append("Suggested action: " + item["action"])
-            if item.get("verification"):
-                parts.append("Verify closure: " + item["verification"])
-            lines.append("- " + " · ".join(markdown(part) for part in parts if part))
-        return [*lines, ""]
-
-    for record in tools:
-        if record["name"] != "AWS Threat Designer" and record["findings"]:
-            out += ["", *tool_records(record)]
-    out += ["", "## 6. Threat Model", ""]
-    if gaps:
-        out += ["| Scenario ID | Scenario | Preconditions | Preventive control | Detection | Related controls |",
-                "| --- | --- | --- | --- | --- | --- |"]
-    for i, gap in enumerate(gaps, 1):
-        out.append(f"| TM{i} | {markdown(gap['scenario'] or gap['impact'])} | {markdown(gap['preconditions'] or 'To verify')} | Proposed action A{i} | {markdown(gap['detection'] or 'To establish')} | {gap['control']} · {gap['evidence']} |")
-    if not gaps:
-        out.append("No supported threat scenario was generated from the selected evidence.")
-    for record in tools:
-        if record["name"] == "AWS Threat Designer" and record["findings"]:
-            out += ["", *tool_records(record)]
-    out += ["", "## 7. References", "", "Excerpt locations use line numbers from the locally extracted page text.", ""]
-    for page in pages:
-        out.append(f"- **{page['key']}** {markdown(page['title'])} · page {page['source_id']} · revision {page['source_version']} · {page['source']}")
-    if tools:
-        out += ["", "### Assessment tools", "", "| Tool | Result | Run or record | Details |", "| --- | --- | --- | --- |"]
-        for record in tools:
-            out.append(f"| {record['name']} | {record['state']} | {markdown(record['reference']) or '—'} | {markdown(record['detail'])} |")
-        for record in tools:
-            if record.get("ledger"):
-                out += ["", "### AWS Well-Architected Security pillar coverage", "",
-                        "| AWS reference | Result | Current project evidence | Document digest |", "| --- | --- | --- | --- |"]
-                for row in record["ledger"]:
-                    reference = f"[{row['id']}]({PUBLIC_BASE}{row['href']})"
-                    out.append(f"| {reference} | {row['status'].replace('-', ' ')} | {markdown(row['evidence']) or '—'} | {row['digest'] or '—'} |")
-    return "\n".join(out) + "\n"
-
-
 class Pipeline:
     def __init__(self, store, catalog, rovo, bedrock, *, parent="", read_children=True, tools=None):
         self.store, self.catalog, self.rovo, self.bedrock = store, catalog, rovo, bedrock
@@ -309,44 +149,21 @@ class Pipeline:
                 return
             self.update(cid, "reading", "Reading the project page and permitted project documents.")
             root = self.rovo.page(case["job"]["root"])
-            root["role"] = "current"
-            pages, omissions = [root], []
-            if self.read_children:
-                try:
-                    related = self.rovo.children(root["source_id"], limit=4)
-                except SRAError:
-                    related = []
-                    omissions.append("Related pages could not be discovered. The assessment relied on the configured project sources.")
-                for ident in related:
-                    try:
-                        child = self.rovo.page(ident)
-                        if child["parent_id"] != root["source_id"] or space_id(child) != space_id(root):
-                            omissions.append("Related page skipped because its project parent or space could not be confirmed.")
-                            continue
-                        if child["title"].startswith("Automated SRA — "):
-                            continue
-                        pages.append({**child, "role": "current"})
-                    except SRAError:
-                        omissions.append("A related page could not be read within the configured project scope.")
-            if case["job"]["prior"]:
-                prior = self.rovo.page(case["job"]["prior"])
-                need(prior["source_id"] != root["source_id"] and space_id(root) == space_id(prior),
-                     "Use a distinct prior architecture page from the same approved project space.")
-                pages.append({**prior, "role": "prior"})
-            for seq, page in enumerate(pages, 1):
-                page["key"] = f"E{seq}"
-            other = {"restricted", "highly restricted", "secret", "top secret"}
-            allow = {item.strip().casefold() for item in os.environ.get("SRA_ROVO_AI_CLASSES", "").split(",") if item.strip()}
-            def permitted(page):
-                category = page["classification"].casefold().strip()
-                return category not in other and (not allow or category in allow)
-            approved = [page for page in pages if permitted(page)]
-            if len(approved) < len(pages):
-                omissions.append("Restricted pages were excluded from inference and report references.")
+            mapping = self.tools.project_mapping(root["source_id"])
+            priorities = mapping.get("decision_controls", [])
+            need(isinstance(priorities, list) and all(isinstance(code, str) for code in priorities),
+                 "Decision controls must be an array of assessment control IDs.")
+            decision_controls = {control_id(code) for code in priorities}
+            need(decision_controls <= set(self.controls), "Decision controls must be part of the selected NIST scope.")
+            prior = self.rovo.page(case["job"]["prior"]) if case["job"]["prior"] else None
+            approved, omissions = collect_pages(self.rovo, root, prior, metadata=mapping.get("evidence_pages"),
+                                                discover=self.read_children)
             batches, windows = plan(self.catalog, self.controls, approved)
             need(bool(batches), "No usable current-state excerpts remain in the approved project documents.")
+            _, profile, profile_review = review_claims(self.bedrock, [], project_profile(self.bedrock, approved), windows)
+            scope = {key: {field: row[field] for field in ("value", "phase", "environment")} for key, row in profile.items()}
             self.update(cid, "tools", "Checking the independent SRA tools linked to this Confluence project.")
-            tools = self.tools.collect(root["source_id"], threat_runner=lambda diagram: run_threat_designer(self.bedrock, diagram),
+            tools = self.tools.collect(root["source_id"], mapping=mapping, threat_runner=lambda diagram: run_threat_designer(self.bedrock, diagram),
                                        wa_runner=lambda: run_wa_review(self.bedrock, aws_reader(), approved))
             tool_status = [{"name": row["name"], "state": row["state"], "detail": row["detail"],
                             "count": len(row["findings"])} for row in tools]
@@ -357,7 +174,7 @@ class Pipeline:
                 codes = [item["id"] for item in controls]
                 selected.update(item["id"] for item in material)
                 try:
-                    result = self.bedrock.assess_documents(controls, material)
+                    result = self.bedrock.assess_documents(controls, material, scope=scope)
                     checks.extend(validate(result, codes, material))
                 except SRAError as exc:
                     failures.append(str(exc))
@@ -367,12 +184,22 @@ class Pipeline:
                 raise SRAError("Bedrock did not complete any assessment batch. " + failures[0])
             if len(selected) < len(windows):
                 omissions.append(f"Reviewed {len(selected)} of {len(windows)} eligible excerpts selected for the controls in scope.")
-            profile = project_profile(self.bedrock, approved)
-            report = render(case, approved, checks, self.catalog, self.org_controls, omissions, windows, tools, profile)
-            fields = {"report": report, "space_id": space_id(root), "root_id": root["source_id"],
-                      "gap_count": sum(r["status"] == "gap" for r in checks),
-                      "unknown_count": sum(r["status"] in ("unknown", "conflict") for r in checks)}
-            if not self.parent:
+            self.update(cid, "verifying", "Independently checking whether project evidence supports each material claim.")
+            checks, _, review = review_claims(self.bedrock, checks, {}, windows)
+            review = {key: value + profile_review[key] for key, value in review.items()}
+            risks = build_risks(checks, tools, windows, decision_controls)
+            requests = missing_requests(checks, decision_controls)
+            report = render(case, approved, checks, self.catalog, self.org_controls, omissions, windows,
+                            tools, profile, risks, requests, review)
+            evidence = appendix(approved, checks, self.catalog, windows, tools, requests, profile)
+            fields = {"report": report, "evidence_report": evidence, "space_id": space_id(root), "root_id": root["source_id"],
+                      "gap_count": len(risks), "unknown_count": len(requests),
+                      "assessment": {"sources": [{k: p[k] for k in ("key", "source_id", "source_version", "kind", "phase", "environment")}
+                                                  for p in approved], "profile": profile, "controls": checks,
+                                     "risks": risks, "requests": requests, "review": review}}
+            if review["unavailable"]:
+                self.update(cid, "review-needed", "Verification is incomplete. The draft is available locally for review or retry.", **fields)
+            elif not self.parent:
                 self.update(cid, "ready", "Local draft ready. No write-back destination is configured.", **fields)
             else:
                 case = self.update(cid, "writing", "Draft ready; checking the authorised Confluence destination.", **fields)

@@ -61,7 +61,8 @@ def evidence_windows(pages):
             records[ident] = {
                 "id": ident, "page": page["key"], "page_id": page["source_id"],
                 "version": page["source_version"], "line_start": first + leading, "line_end": last,
-                "role": page["role"], "text": text,
+                "role": page["role"], "text": text, "kind": page.get("kind", "document"),
+                "phase": page.get("phase", page["role"]), "environment": page.get("environment", ""),
             }
 
         for number, line in enumerate(page["text"].splitlines(), 1):
@@ -101,7 +102,7 @@ def plan(catalog, ids, pages):
         controls, all_terms, by_control = [], set(), {}
         for key in group:
             entry = catalog.controls[key]
-            objective = entry["objectives"][:3]
+            objective = entry["objectives"]
             specific = words(entry["title"] + " " + " ".join(objective))
             family = words(FAMILY_TERMS.get(key.split("-")[0], ""))
             all_terms |= specific | family
@@ -115,17 +116,29 @@ def plan(catalog, ids, pages):
 
         chosen = []
         max_current = BATCH_EXCERPTS - bool(previous)
+        def overall_relevance(row):
+            return len(keywords[row["id"]] & all_terms)
+
+        # Keep explicit rollout stages visible even when general project pages rank higher.
+        for phase in ("transition", "target"):
+            staged = [row for row in current if row["phase"] == phase]
+            if staged and len(chosen) < max_current:
+                chosen.append(max(staged, key=overall_relevance))
         # Cover different controls before adding additional excerpts for any one control.
         for rank in range(min(2, len(current))):
             for key in group:
                 winner = by_control[key][rank]
                 if len(chosen) < max_current and winner not in chosen:
                     chosen.append(winner)
+        if len(chosen) < max_current:
+            remaining = [row for row in sorted(current, key=overall_relevance, reverse=True) if row not in chosen]
+            chosen.extend(remaining[:max_current - len(chosen)])
         if previous:
-            chosen.append(max(previous, key=lambda row: len(keywords[row["id"]] & all_terms)))
+            chosen.append(max(previous, key=overall_relevance))
         for item in controls:
             item["suggested_evidence"] = [row["id"] for row in by_control[item["id"]] if row in chosen][:2]
-        batches.append((controls, [{k: row[k] for k in ("id", "role", "text")} for row in chosen]))
+        batches.append((controls, [{k: row[k] for k in ("id", "role", "text", "kind", "phase", "environment")}
+                                   for row in chosen]))
     return batches, windows
 
 
@@ -181,5 +194,6 @@ def project_profile(bedrock, pages):
         value, ref, quote = (row.get(field) for field in ("value", "evidence", "quote"))
         if all(isinstance(x, str) and not SECRET.search(x) for x in (value, ref, quote)) and \
                 12 <= len(quote) <= 340 and quote in material.get(ref, {}).get("text", "") and value.strip():
-            checked[key] = {"value": value.strip()[:450], "location": evidence_location(row, windows)}
+            checked[key] = {"value": value.strip()[:450], "location": evidence_location(row, windows),
+                            "evidence": ref, "quote": quote}
     return checked

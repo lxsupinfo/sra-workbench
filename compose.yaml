@@ -1,6 +1,6 @@
 services:
   network_guard:
-    image: ${SRA_IMAGE:-sra-workbench-corporate:1.2}
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.3}
     pull_policy: never
     user: "0:0"
     entrypoint: ["/app/network-lockdown.sh"]
@@ -36,7 +36,7 @@ services:
         ipv4_address: 172.30.231.2
 
   workbench:
-    image: ${SRA_IMAGE:-sra-workbench-corporate:1.2}
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.3}
     pull_policy: never
     command: ["serve", "--container", "--port", "8765", "--browser-port", "${SRA_PORT:-28765}"]
     environment:
@@ -101,7 +101,7 @@ services:
 
   aws_docs:
     profiles: ["well-architected"]
-    image: ${SRA_IMAGE:-sra-workbench-corporate:1.2}
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.3}
     pull_policy: never
     command: ["aws-docs"]
     read_only: true

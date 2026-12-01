@@ -150,10 +150,13 @@ def run(bedrock, read, pages):
         if row and status in GAP:
             findings.append({"title": row["observation"], "reference": ident,
                              "detail": f"{row['impact']} · {location} · “{row['quote']}”",
-                             "action": row["fix"], "verification": row["verification"]})
+                             "action": row["fix"], "verification": row["verification"],
+                             "evidence": {"evidence": row["evidence"], "quote": row["quote"]}})
     gap_count = len(findings)
     unknown = sum(row["status"] == "cannot-determine" for row in ledger)
+    unavailable = len(inventory) - len(records)
     note = (f"AWS Security pillar · {len(eligible)}/{len(inventory)} public practice pages · "
-            f"{len(records)}/{len(inventory)} decisions · {gap_count} candidate gaps · {unknown} need more project evidence.")
+            f"{len(records) - unknown} statuses based on project evidence ({gap_count} candidates) · "
+            f"{unknown} need more project evidence · {unavailable} unavailable.")
     return {"state": "native-run" if len(records) == len(inventory) else "native-partial", "reference": f"AWS TOC {version}",
             "detail": note, "findings": findings, "ledger": ledger}

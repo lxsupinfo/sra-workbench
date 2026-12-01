@@ -12,12 +12,21 @@ Create `private/projects.json` in the local Compose directory. Set the IDs for t
     "ciso_assessment": "1a0e43ea-615a-4cfa-98df-219b9fa27e83",
     "guardian_project": "example-guardian-project",
     "well_architected": "security",
-    "threat_designer": "native"
+    "threat_designer": "native",
+    "decision_controls": ["AU-6", "SC-28"],
+    "evidence_pages": {
+      "123456790": {"kind": "test", "phase": "target", "environment": "pre-production"},
+      "123456791": {"kind": "change", "phase": "transition", "environment": "pre-production"}
+    }
   }
 }
 ```
 
 Mount approved artifacts at `private/evidence/<Confluence-page-ID>/`. The workbench uses fixed file names and does not follow references embedded in them. Every record that enters the report must be approved for the same Confluence destination.
+
+`evidence_pages` and `decision_controls` are optional. Mapped pages must resolve inside the approved project's Confluence tree. Discovery follows approved descendants up to three levels and reads up to eighteen pages per run, including any designated baseline. Put important evidence pages in the mapping to prioritise them. Supported evidence kinds are `document`, `architecture`, `policy`, `configuration`, `test`, `change`, and `attestation`. Phases are `current`, `target`, `transition`, and `prior`. The project page and prior baseline are supplied through the existing project form. A decision control must be in the configured NIST scope. The report highlights its findings or evidence requests ahead of a decision. Assessment scope, ratings and approval can remain pending.
+
+The workbench verifies draft system facts and findings in separate Bedrock requests using literal quoted evidence plus surrounding text. Evidence from a target or migration phase stays scoped to that phase. Claims with insufficient or contradictory evidence become requests. An unavailable review keeps the report locally for retry. Use the local **View evidence appendix** link for control-by-control detail, tool observations and base/current comparisons. Confluence receives the decision report with links to the approved original sources.
 
 | Tool | Setup | What the bot does |
 | --- | --- | --- |

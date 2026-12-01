@@ -26,12 +26,12 @@ class FlowTest(unittest.TestCase):
     def wait(self, app, ident):
         for _ in range(100):
             job = app.store.get(ident)["job"]
-            if job["stage"] in ("published", "failed", "ready", "uncertain"):
+            if job["stage"] in ("published", "failed", "ready", "uncertain", "review-needed"):
                 return job
             time.sleep(.01)
         self.fail("The assessment did not reach a terminal stage.")
 
-    def run_case(self, temp, *, stop_write=False, failed_batch="", write_parent="99", tools=None):
+    def run_case(self, temp, *, stop_write=False, failed_batch="", write_parent="99", tools=None, review_outage=False):
         source = document("42", text=QUOTE + "\npassword=synthetic-test-credential")
         rovo = Mock()
         rovo.page_id.side_effect = lambda value: value
@@ -46,6 +46,14 @@ class FlowTest(unittest.TestCase):
             return {**document("100", parent=parent["source_id"], text=report), "title": title}
         rovo.create_report.side_effect = written
         model = Mock()
+        def model_json(prompt, request, max_tokens):
+            if request["review"] == "sra-project-profile":
+                return {"fields": {}}
+            if review_outage:
+                raise SRAError("Second model request was unavailable.")
+            return {"reviews": [{"id": row["id"], "verdict": "supported", "basis": "test"}
+                                for row in request["claims"]]}
+        model.request_json.side_effect = model_json
         examples = [
             {"control": "AU-6", "status": "gap", "evidence": "E1", "quote": QUOTE,
              "observation": "Role changes were absent from detection.", "impact": "Incorrect roles can persist.",
@@ -53,7 +61,7 @@ class FlowTest(unittest.TestCase):
             {"control": "AC-6", "status": "observed", "evidence": "E99", "quote": "Invented proof.",
              "observation": "This should be rejected."},
         ]
-        def assess(controls, excerpts):
+        def assess(controls, excerpts, *, scope):
             ids = {item["id"] for item in controls}
             if failed_batch == "all" or failed_batch in ids:
                 raise SRAError("The synthetic Bedrock batch was denied.")
@@ -76,6 +84,7 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(1, job["source_count"])
             self.assertIn("## 7. References", job["report"])
             self.assertIn("Automated SRA draft", job["report"])
+            self.assertIn("## Tool evidence and hypotheses", job["evidence_report"])
             self.assertNotIn("Invented proof", job["report"])
             self.assertNotIn("password=", str(model.assess_documents.call_args))
             self.assertNotIn("classified page", str(model.assess_documents.call_args))
@@ -110,6 +119,15 @@ class FlowTest(unittest.TestCase):
             self.assertEqual("failed", job["stage"])
             self.assertIn("did not complete any assessment batch", job["error"])
             self.assertFalse(job["report"])
+            rovo.create_report.assert_not_called()
+
+    def test_unavailable_independent_review_keeps_the_draft_local(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            app, cid, rovo, _, _ = self.run_case(temp, review_outage=True)
+            job = self.wait(app, cid)
+            self.assertEqual("review-needed", job["stage"])
+            self.assertEqual(0, job["gap_count"])
+            self.assertIn("could not be independently checked", job["report"])
             rovo.create_report.assert_not_called()
 
     def test_project_write_mode_uses_the_verified_project_root(self):

@@ -129,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/":
             self.overview()
         else:
-            match = re.fullmatch(r"/case/(SRA-[0-9A-F]{8})(/report)?", path)
+            match = re.fullmatch(r"/case/(SRA-[0-9A-F]{8})(/report|/evidence)?", path)
             if not match:
                 self.send(404, "Page not found.")
                 return
@@ -137,8 +137,9 @@ class Handler(BaseHTTPRequestHandler):
                 case = self.app.store.get(match[1])
                 need("job" in case, "Assessment not found.")
                 if match[2]:
-                    need(bool(case["job"]["report"]), "This report is not ready.")
-                    self.send(200, views.report(case, self.app.csrf))
+                    appx = match[2] == "/evidence"
+                    need(bool(case["job"].get("evidence_report" if appx else "report")), "This report is not ready.")
+                    self.send(200, views.report(case, self.app.csrf, evidence=appx))
                 else:
                     self.send(200, views.project(case, self.app.csrf, self.app.flow))
             except SRAError as e:
