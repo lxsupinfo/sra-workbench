@@ -21,6 +21,7 @@ ROVO_PIN = "172.30.231.10"
 BEDROCK_PIN = "172.30.231.11"
 CISO_PIN = "172.30.231.12"
 GUARDIAN_PIN = "172.30.231.13"
+WA_DOCS_PIN = "172.30.231.14"
 MAX_RESPONSE = 3_000_000
 SECRET = re.compile(
     r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|"
@@ -94,12 +95,12 @@ class Endpoint:
             self.context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     @classmethod
-    def configured(cls, prefix, pin):
+    def configured(cls, prefix, pin, *, same_host_public=False):
         url = os.environ.get(prefix + "_URL", "").strip()
         if not url:
             return None
         return cls(url, pin, tls_name=os.environ.get(prefix + "_TLS_NAME", ""),
-                   ca=mounted_ca(), allow_private_http=os.environ.get(prefix + "_ALLOW_LOCAL_HTTP") == "1")
+                   ca=mounted_ca(), allow_private_http=same_host_public or os.environ.get(prefix + "_ALLOW_LOCAL_HTTP") == "1")
 
     def request(self, *, payload=None, extra_headers=None, path=None, response_id=None, timeout=35, method="POST", query=None):
         target = path or self.path

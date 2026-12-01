@@ -55,11 +55,13 @@ docker compose up -d --pull never --wait
 - 生成候选发现、业务影响、整改办法和关闭测试。引用定位到页面版本和本地提取文本的行号。缺少证据或当前资料相互冲突时，列出需要补的证据。架构变更只有在前后均能引用原文时才列为差异。风险评级和接受决定保留待确认。
 - 每次只创建一份私密报告。写入结果不确定时，**Check for the existing Confluence page** 仅查找并核实同一报告，不发起第二次创建。
 - 原始页面在处理时进入内存，持久化项目状态、报告和用于引用的有限摘录。数据卷应放在公司批准且受加密保护的存储、备份和删除策略内。
-- 独立评估工具会在项目页和报告里显示运行结果、记录数和来源。CISO Assistant 与 Guardian Agent 读取已绑定记录，AWS Threat Designer 可运行上游流程，AWS Well-Architected Review 自动读入原版 Skill 的结构化结果。详见[工具接入](assessment-tools.md)。
+- 独立评估工具会在项目页和报告里显示运行结果、记录数和来源。CISO Assistant 与 Guardian Agent 读取已绑定记录，AWS Threat Designer 可运行上游流程，AWS Well-Architected 可自动检查 AWS Security Pillar 的公开建议，也支持导入既有评估。详见[工具接入](assessment-tools.md)。
 
 ## 4. 验收范围
 
 离线镜像运行不拉取任何包。初始化后网络只放行已建立连接及明确配置的连接器目标地址和端口。公司连接器的下游路由由公司控制并确认。
+
+启用 `well-architected` 后，由独立容器获取 AWS 公开目录和最佳实践页面。该容器没有公司项目挂载、评估数据库或连接凭证。它只转发固定格式的公开资料请求。项目材料仍只进入批准的 Bedrock 路径。
 
 已用合成 HTTPS Rovo / Bedrock 接口验证流程。配置好公司连接后，先用试点项目的页面 ID 运行：
 

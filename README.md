@@ -13,8 +13,8 @@ The source release can be built for `linux/amd64` or `linux/arm64`. The first bu
 ```sh
 # Use linux/amd64 for Intel/AMD, or replace it with linux/arm64 for Apple Silicon.
 docker build --platform linux/amd64 -f Dockerfile.base -t sra-workbench-approved-base:latest .
-docker build --platform linux/amd64 --pull=false --network=none -t sra-workbench-corporate:1.1 .
-docker save -o sra-workbench-docker.tar sra-workbench-corporate:1.1
+docker build --platform linux/amd64 --pull=false --network=none -t sra-workbench-corporate:1.2 .
+docker save -o sra-workbench-docker.tar sra-workbench-corporate:1.2
 ```
 
 On the target computer, use the same source directory and the approved image archive.
@@ -35,7 +35,7 @@ With both connectors configured, the workbench reads the project page and up to 
 
 The bundled NIST 5.2.0 catalog and assessment procedures are public reference material. The default policy selects a 16-control pilot subset. Use `SRA_CONTROL_IDS` to select the approved organisational scope.
 
-The assessment can also collect CISO Assistant risk records, Guardian Agent evidence, an AWS Well-Architected Review export, and a native AWS Threat Designer threat model. Each project's report records which tools ran and which inputs were imported. See the [tool setup guide](docs/assessment-tools.md).
+The assessment can also collect CISO Assistant risk records and Guardian Agent evidence, run the AWS Well-Architected Security pillar against live AWS documentation, and run AWS Threat Designer on an approved architecture diagram. The report records which tools ran, what they covered and which inputs were imported. See the [tool setup guide](docs/assessment-tools.md).
 
 ## Run checks
 

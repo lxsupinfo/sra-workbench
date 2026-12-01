@@ -5,12 +5,13 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from .assessment import evidence_location, plan
+from .assessment import PROFILE_FIELDS, evidence_location, plan, project_profile
 from .catalog import control_id
 from .core import SRAError, create_case, field, need, now
 from .private import SECRET, require_clean
 from .tool_evidence import AssessmentTools
 from .threat_designer import run as run_threat_designer
+from .wa_review import PUBLIC_BASE, aws_reader, run as run_wa_review
 
 DEFAULT_CONTROLS = "AC-2 AC-6 IA-2 IA-5 AU-2 AU-6 CM-3 CM-6 CP-9 IR-4 RA-5 SA-9 SC-7 SC-8 SC-28 SI-4"
 ACTIVE = {"queued", "reading", "tools", "assessing", "writing"}
@@ -110,7 +111,7 @@ def markdown(value):
     return re.sub(r"([\\\x60*_{\[\]()!|$~])", r"\\\1", text)
 
 
-def render(case, pages, results, catalog, org_controls, omissions, windows, tools=()):
+def render(case, pages, results, catalog, org_controls, omissions, windows, tools=(), profile=None):
     gaps = [row for row in results if row["status"] == "gap"]
     unknowns = [row for row in results if row["status"] == "unknown"]
     conflicts = [row for row in results if row["status"] == "conflict"]
@@ -119,6 +120,15 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
     def cited(row, ref="evidence", quote="quote"):
         return f"{evidence_location(row, windows, ref)} — “{markdown(row[quote])}”"
 
+    profile = profile or {}
+
+    def profile_line(key):
+        label = PROFILE_FIELDS[key]
+        row = profile.get(key)
+        if row:
+            return f"- **{label}** · {markdown(row['value'])} ({row['location']})"
+        return f"- **{label}** · Awaiting source evidence."
+
     marker = "SRA report reference " + case["id"]
     out = [f"# {markdown(case['title'])} — Security Risk Assessment", "",
            f"**Automated SRA draft. Security opinion and risk acceptance pending.** {marker}", "",
@@ -126,22 +136,42 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
            f"Reviewed {len(pages)} project or baseline pages against {len(results)} selected NIST controls. "
            f"Recorded {len(gaps)} candidate gaps, {len(observed)} documented observations and "
            f"{len(unknowns) + len(conflicts)} controls awaiting confirmation ({len(conflicts)} with conflicting evidence).",
-           "", "Overall residual risk: pending assessment against the organization's approved risk matrix.", "",
+           "", f"Assessment objective: Evaluate the security posture of {markdown(case['title'])} for the documented use case.",
+           "- **Security opinion** · Pending authorised review.",
+           "- **Overall residual risk** · Pending application of the approved risk matrix to implemented controls.",
+           "- **Key decision** · Review the documented issues and evidence requests before deciding on approval.",
+           *(f"- **Main risk driver** · {markdown(row['observation'])}" for row in gaps[:3]),
+           "- **Required conditions** · Proposed closure criteria are listed below. Security approval and gating decisions are pending.", "",
            "### 1.1 Actions Table", "",
-           "| ID | Related risk / scenario | Required outcome | Owner / due | Closure evidence |",
-           "| --- | --- | --- | --- | --- |"]
+           "| ID | Related risk / scenario | Required outcome | Owner | Due date | Acceptance evidence | Status |",
+           "| --- | --- | --- | --- | --- | --- | --- |"]
+    independent = [finding for tool in tools for finding in tool["findings"] if finding.get("verification")]
+    duplicated = set()
     for i, gap in enumerate(gaps, 1):
-        out.append(f"| A{i} | R{i}, TM{i}, {gap['control']} | {markdown(gap['fix'])} | To confirm | {markdown(gap['verification'])} |")
-    if not gaps:
-        out.append("| — | — | No sufficiently supported candidate gap in the sampled evidence | — | — |")
+        related = [f"R{i}", f"TM{i}", gap["control"]]
+        for index, item in enumerate(independent):
+            if item["action"] == gap["fix"] and item["verification"] == gap["verification"]:
+                related.append(markdown(item["reference"]))
+                duplicated.add(index)
+        out.append(f"| A{i} | {', '.join(related)} | {markdown(gap['fix'])} | To confirm | To confirm | {markdown(gap['verification'])} | Proposed |")
+    separate = [item for index, item in enumerate(independent) if index not in duplicated]
+    for index, item in enumerate(separate, len(gaps) + 1):
+        out.append(f"| A{index} | {markdown(item['reference'])} | {markdown(item['action'])} | To confirm | To confirm | {markdown(item['verification'])} | Proposed |")
+    if not gaps and not independent:
+        out.append("| — | — | No sufficiently supported candidate gap in the sampled evidence | — | — | — | — |")
     out += ["", "## 2. Scope and Boundaries", "",
             "Assessment type: " + ("Architecture change" if case["type"] == "change" else "New project") + ".",
             f"Control reference: NIST SP 800-53 / 800-53A {catalog.version}. Selection: " +
             ("configured organization controls." if org_controls else "pilot subset; remaining catalog entries were outside this run."),
+            "", "### 2.1 In Scope", "", profile_line("purpose"), profile_line("deployment"),
             *[f"- {page['key']} {markdown(page['title'])} · revision {page['source_version']} · {page['role']}" for page in pages],
             *[f"- {markdown(note)}" for note in omissions],
+            "", "### 2.2 Out of Scope", "", profile_line("exclusions"),
+            "- Review coverage is bounded by the approved source pages, mapped tool records and selected controls.",
+            "", "### 2.3 Assessment Validity and Re-assessment Triggers", "", profile_line("review"),
+            "- Re-assess material changes to integrations, data classification, trust boundaries, operating environment or the controls on which this decision depends.",
             "", "## 3. System Overview", "",
-            "The statements below are sourced observations. Confirm system boundaries, environment and dependencies from the references."]
+            *[profile_line(key) for key in ("architecture", "actors", "data", "authentication", "network", "monitoring")]]
     for row in observed:
         out.append(f"- **{row['control']}** {markdown(row['observation'])} · {cited(row)}")
     if case["type"] == "change":
@@ -153,12 +183,12 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
                     f"  - Current: {cited(row)}"]
         if not changes:
             out.append("The assessment could not verify a control-relevant change from paired prior and current excerpts.")
-    out += ["", "## 4. Risk Summary", "", "| ID | Risk event | Business impact | Inherent risk | Residual risk |",
-            "| --- | --- | --- | --- | --- |"]
+    out += ["", "## 4. Risk Summary", "", "| ID | Risk event | Business impact | Inherent risk | Key mitigations | Residual risk |",
+            "| --- | --- | --- | --- | --- | --- |"]
     for i, gap in enumerate(gaps, 1):
-        out.append(f"| R{i} | {markdown(gap['scenario'] or gap['observation'])} | {markdown(gap['impact'])} | Pending | Pending |")
+        out.append(f"| R{i} | {markdown(gap['scenario'] or gap['observation'])} | {markdown(gap['impact'])} | Pending | Proposed A{i} · {gap['control']} · TM{i} | Pending |")
     if not gaps:
-        out.append("| — | No risk statement supported by the sampled sources | — | Pending | Pending |")
+        out.append("| — | No risk statement supported by the sampled sources | — | Pending | — | Pending |")
     out += ["", "## 5. Control Gaps", ""]
     for i, gap in enumerate(gaps, 1):
         out += [f"### {gap['control']} · R{i}", "", markdown(gap["observation"]), "",
@@ -176,10 +206,16 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
         out.append("No additional evidence requests were recorded in this run.")
     states = {"gap": "Candidate gap", "observed": "Documented observation",
               "unknown": "Evidence needed", "conflict": "Conflicting evidence"}
-    out += ["", "### Assessment coverage", "", "| Control | Result | Evidence |", "| --- | --- | --- |"]
+    gap_actions = {row["control"]: f"A{index}" for index, row in enumerate(gaps, 1)}
+    out += ["", "### NIST control assessment", "", "| Control and assessment question | Current state | Gap / finding | Recommendation | Evidence |",
+            "| --- | --- | --- | --- | --- |"]
     for row in results:
         refs = ", ".join(evidence_location(row, windows, key) for key in ("evidence", "other_evidence") if row.get(key))
-        out.append(f"| {row['control']} | {states[row['status']]} | {refs or '—'} |")
+        entry = catalog.controls[row["control"]]
+        heading = f"{row['control']} · {markdown(entry['title'])}"
+        reference = gap_actions.get(row["control"], "Confirm evidence" if row["status"] in ("unknown", "conflict") else "—")
+        text = markdown(row.get("observation", "")) or "—"
+        out.append(f"| {heading} | {states[row['status']]} | {text} | {reference} | {refs or '—'} |")
 
     def tool_records(record):
         lines = [f"### {record['name']}", ""]
@@ -187,6 +223,8 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
             parts = [item["reference"], item["title"], item["detail"]]
             if item["action"]:
                 parts.append("Suggested action: " + item["action"])
+            if item.get("verification"):
+                parts.append("Verify closure: " + item["verification"])
             lines.append("- " + " · ".join(markdown(part) for part in parts if part))
         return [*lines, ""]
 
@@ -194,10 +232,11 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
         if record["name"] != "AWS Threat Designer" and record["findings"]:
             out += ["", *tool_records(record)]
     out += ["", "## 6. Threat Model", ""]
+    if gaps:
+        out += ["| Scenario ID | Scenario | Preconditions | Preventive control | Detection | Related controls |",
+                "| --- | --- | --- | --- | --- | --- |"]
     for i, gap in enumerate(gaps, 1):
-        out += [f"- **TM{i} / {gap['control']}** {markdown(gap['scenario'] or gap['impact'])} "
-                f"Preconditions: {markdown(gap['preconditions'] or 'To verify')}. "
-                f"Detection: {markdown(gap['detection'] or 'To establish')}. Evidence: {gap['evidence']}."]
+        out.append(f"| TM{i} | {markdown(gap['scenario'] or gap['impact'])} | {markdown(gap['preconditions'] or 'To verify')} | Proposed action A{i} | {markdown(gap['detection'] or 'To establish')} | {gap['control']} · {gap['evidence']} |")
     if not gaps:
         out.append("No supported threat scenario was generated from the selected evidence.")
     for record in tools:
@@ -210,6 +249,13 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
         out += ["", "### Assessment tools", "", "| Tool | Result | Run or record | Details |", "| --- | --- | --- | --- |"]
         for record in tools:
             out.append(f"| {record['name']} | {record['state']} | {markdown(record['reference']) or '—'} | {markdown(record['detail'])} |")
+        for record in tools:
+            if record.get("ledger"):
+                out += ["", "### AWS Well-Architected Security pillar coverage", "",
+                        "| AWS reference | Result | Current project evidence | Document digest |", "| --- | --- | --- | --- |"]
+                for row in record["ledger"]:
+                    reference = f"[{row['id']}]({PUBLIC_BASE}{row['href']})"
+                    out.append(f"| {reference} | {row['status'].replace('-', ' ')} | {markdown(row['evidence']) or '—'} | {row['digest'] or '—'} |")
     return "\n".join(out) + "\n"
 
 
@@ -300,7 +346,8 @@ class Pipeline:
             batches, windows = plan(self.catalog, self.controls, approved)
             need(bool(batches), "No usable current-state excerpts remain in the approved project documents.")
             self.update(cid, "tools", "Checking the independent SRA tools linked to this Confluence project.")
-            tools = self.tools.collect(root["source_id"], threat_runner=lambda diagram: run_threat_designer(self.bedrock, diagram))
+            tools = self.tools.collect(root["source_id"], threat_runner=lambda diagram: run_threat_designer(self.bedrock, diagram),
+                                       wa_runner=lambda: run_wa_review(self.bedrock, aws_reader(), approved))
             tool_status = [{"name": row["name"], "state": row["state"], "detail": row["detail"],
                             "count": len(row["findings"])} for row in tools]
             self.update(cid, "assessing", "Comparing selected NIST controls with bounded project excerpts.",
@@ -320,7 +367,8 @@ class Pipeline:
                 raise SRAError("Bedrock did not complete any assessment batch. " + failures[0])
             if len(selected) < len(windows):
                 omissions.append(f"Reviewed {len(selected)} of {len(windows)} eligible excerpts selected for the controls in scope.")
-            report = render(case, approved, checks, self.catalog, self.org_controls, omissions, windows, tools)
+            profile = project_profile(self.bedrock, approved)
+            report = render(case, approved, checks, self.catalog, self.org_controls, omissions, windows, tools, profile)
             fields = {"report": report, "space_id": space_id(root), "root_id": root["source_id"],
                       "gap_count": sum(r["status"] == "gap" for r in checks),
                       "unknown_count": sum(r["status"] in ("unknown", "conflict") for r in checks)}

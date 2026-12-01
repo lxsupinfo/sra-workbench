@@ -169,7 +169,7 @@ class AssessmentTools:
         value = read_document(self.directory, self.directory / "evidence" / project / filename)
         return convert(value) if value is not None else None
 
-    def collect(self, project, *, threat_runner=None):
+    def collect(self, project, *, threat_runner=None, wa_runner=None):
         need(isinstance(project, str) and bool(re.fullmatch(r"\d{1,30}", project)), "Invalid Confluence project ID.")
 
         def mapping():
@@ -193,9 +193,20 @@ class AssessmentTools:
             _, ref, _, rows = threat_designer(threat_runner(goal))
             return "native-run", ref, "Ran the AWS Threat Designer pipeline on the approved architecture diagram.", rows
 
+        wa_ledger = None
+
+        def well():
+            nonlocal wa_ledger
+            if mapping().get("well_architected") != "security":
+                return self.artifact(project, "aws-well-architected-review.json", well_architected)
+            need(wa_runner is not None, "Live AWS Well-Architected review is not available.")
+            result = wa_runner()
+            wa_ledger = result["ledger"]
+            return result["state"], result["reference"], result["detail"], result["findings"]
+
         operations = (lambda: self.mapped("ciso", mapping().get("ciso_assessment")),
                       lambda: self.mapped("guardian", mapping().get("guardian_project")),
-                      lambda: self.artifact(project, "aws-well-architected-review.json", well_architected),
+                      well,
                       threat)
         records = []
         for name, operation in zip(TOOLS, operations):
@@ -210,5 +221,8 @@ class AssessmentTools:
             accepted = [row for row in rows if row["title"]]
             if len(accepted) > MAX_ROWS:
                 detail += f" Showing {MAX_ROWS} of {len(accepted)} usable records."
-            records.append({"name": name, "state": state, "reference": ref, "detail": detail, "findings": accepted[:MAX_ROWS]})
+            record = {"name": name, "state": state, "reference": ref, "detail": detail, "findings": accepted[:MAX_ROWS]}
+            if name == "AWS Well-Architected Review" and wa_ledger is not None:
+                record["ledger"] = wa_ledger
+            records.append(record)
         return records

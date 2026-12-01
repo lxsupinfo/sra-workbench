@@ -1,6 +1,6 @@
 services:
   network_guard:
-    image: ${SRA_IMAGE:-sra-workbench-corporate:1.1}
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.2}
     pull_policy: never
     user: "0:0"
     entrypoint: ["/app/network-lockdown.sh"]
@@ -10,6 +10,7 @@ services:
       SRA_BEDROCK_URL: "${SRA_BEDROCK_URL:-}"
       SRA_CISO_URL: "${SRA_CISO_URL:-}"
       SRA_GUARDIAN_URL: "${SRA_GUARDIAN_URL:-}"
+      SRA_WA_DOCS_URL: "${SRA_WA_DOCS_URL:-}"
     ports:
       - "127.0.0.1:${SRA_PORT:-28765}:8765"
     cap_drop: [ALL]
@@ -35,7 +36,7 @@ services:
         ipv4_address: 172.30.231.2
 
   workbench:
-    image: ${SRA_IMAGE:-sra-workbench-corporate:1.1}
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.2}
     pull_policy: never
     command: ["serve", "--container", "--port", "8765", "--browser-port", "${SRA_PORT:-28765}"]
     environment:
@@ -73,6 +74,8 @@ services:
       SRA_GUARDIAN_URL: "${SRA_GUARDIAN_URL:-}"
       SRA_GUARDIAN_TLS_NAME: "${SRA_GUARDIAN_TLS_NAME:-}"
       SRA_GUARDIAN_TOKEN_FILE: "${SRA_GUARDIAN_TOKEN_FILE:-}"
+      SRA_WA_DOCS_URL: "${SRA_WA_DOCS_URL:-}"
+      SRA_WA_DOCS_TLS_NAME: "${SRA_WA_DOCS_TLS_NAME:-}"
     network_mode: service:network_guard
     depends_on:
       network_guard:
@@ -95,6 +98,19 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 64
+
+  aws_docs:
+    profiles: ["well-architected"]
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.2}
+    pull_policy: never
+    command: ["aws-docs"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 24
+    networks:
+      isolated:
+        ipv4_address: 172.30.231.14
 
 volumes:
   assessment_data:

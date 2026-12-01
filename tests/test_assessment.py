@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from sra.assessment import evidence_location, plan, evidence_windows
+from sra.assessment import evidence_location, plan, evidence_windows, project_profile
 from sra.automation import validate
 from sra.catalog import Catalog
 from sra.core import SRAError
@@ -18,6 +18,18 @@ def page(key, text, role="current"):
 
 
 class AssessmentEvidenceTest(unittest.TestCase):
+    def test_project_profile_only_uses_literal_current_project_evidence(self):
+        model = Mock()
+        model.request_json.return_value = {"fields": {
+            "architecture": {"value": "Current design", "evidence": "E1", "quote": LATE},
+            "purpose": {"value": "The retired design", "evidence": "E2", "quote": BASELINE},
+            "network": {"value": "Made up", "evidence": "E1", "quote": "Not present in the current page."},
+        }}
+        result = project_profile(model, [page("E1", LATE), page("E2", BASELINE, "prior")])
+        self.assertEqual({"architecture"}, set(result))
+        self.assertIn("page 42 v7", result["architecture"]["location"])
+        self.assertNotIn(BASELINE, str(model.request_json.call_args))
+
     def test_selects_late_control_evidence_and_keeps_its_source_location(self):
         intro = "\n".join(f"Supplier planning record {i} catalogues ordinary inventory batches." for i in range(110))
         pages = [page("E1", intro + "\n\nAudit review and logging\n" + LATE)]
