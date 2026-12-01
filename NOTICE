@@ -1,0 +1,8 @@
+SRA Workbench
+Copyright 2026 lxsupinfo and contributors
+
+The files in data/ contain NIST OSCAL content and provenance. The NIST
+content is provided under its upstream public-domain and CC0 dedication,
+recorded in data/NIST-OSCAL-LICENSE.md. See data/source.json for the source
+commit and source file hashes. Use of this content does not imply NIST
+endorsement of SRA Workbench.

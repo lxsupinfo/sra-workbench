@@ -1,0 +1,292 @@
+import hashlib
+import html
+import json
+import os
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
+
+from .catalog import control_id
+from .core import SRAError, create_case, field, need, now
+from .private import SECRET, require_clean
+
+DEFAULT_CONTROLS = "AC-2 AC-6 IA-2 IA-5 AU-2 AU-6 CM-3 CM-6 CP-9 IR-4 RA-5 SA-9 SC-7 SC-8 SC-28 SI-4"
+ACTIVE = {"queued", "reading", "assessing", "writing"}
+LABELS = {"queued": "Queued", "reading": "Reading Confluence", "assessing": "Checking evidence in Bedrock",
+          "writing": "Writing report to Confluence", "ready": "Report ready locally", "published": "Report in Confluence",
+          "failed": "Needs attention", "uncertain": "Write-back needs reconciliation", "new": "Ready to start"}
+
+
+def new_assessment(data):
+    name = field(data, "name", "Project name", limit=110)
+    root = field(data, "root", "Confluence project page", limit=600)
+    prior = field(data, "prior", "Prior architecture page", limit=600, optional=data.get("type") == "new")
+    require_clean(name)
+    case = create_case({"title": name, "owner": "Local operator", "environment": "Documented project scope",
+                        "business": "Review the security posture of the documented project.",
+                        "type": data.get("type"), "prior": prior})
+    case["job"] = {
+        "root": root, "prior": prior, "stage": "new", "events": [], "report": "", "url": "",
+        "error": "", "write_attempted": False, "source_count": 0, "gap_count": 0, "unknown_count": 0,
+    }
+    return case
+
+
+def event(job, state, text):
+    job["stage"] = state
+    job["events"].append({"at": now(), "stage": state, "text": text})
+
+
+def scope_controls(catalog):
+    configured = os.environ.get("SRA_CONTROL_IDS", "").strip()
+    codes = list(dict.fromkeys(control_id(word) for word in (configured or DEFAULT_CONTROLS).replace(",", " ").split()))
+    need(1 <= len(codes) <= 40 and all(code in catalog.controls and not catalog.controls[code]["withdrawn"] for code in codes),
+         "Configure between one and forty valid, current NIST control IDs.")
+    return codes, bool(configured)
+
+
+def space_id(page):
+    return page.get("space_id") or page.get("space_key", "")
+
+
+def excerpts(pages):
+    output = []
+    for page in pages:
+        clean = []
+        for line in page["text"].splitlines():
+            if SECRET.search(line):
+                continue
+            clean.append(line[:1000])
+        text = "\n".join(clean).strip()[:3400]
+        if text:
+            output.append({"id": page["key"], "role": page["role"], "text": text})
+    return output
+
+
+def validate(rows, ids, allowed):
+    need(isinstance(rows, dict) and isinstance(rows.get("assessments"), list), "Bedrock returned an invalid assessment.")
+    sources = {doc["id"]: doc for doc in allowed}
+    seen = {}
+    for raw in rows["assessments"][:50]:
+        if not isinstance(raw, dict) or raw.get("control") not in ids:
+            continue
+        control = raw["control"]
+        if control in seen:
+            continue
+        def safe(key, cap=480):
+            value = raw.get(key, "")
+            return value.strip()[:cap] if isinstance(value, str) and not SECRET.search(value) else ""
+        ref, quote = safe("evidence", 20), safe("quote", 380)
+        source = sources.get(ref)
+        status = raw.get("status")
+        record = {"control": control, "status": "unknown",
+                  "verification": safe("verification") or "Confirm the control with configuration, a test result or an owner attestation."}
+        if status in ("gap", "observed") and source and quote and quote in source["text"] and source["role"] != "prior":
+            observation, impact, fix = safe("observation"), safe("impact"), safe("fix")
+            if observation and (status == "observed" or (impact and fix and safe("verification"))):
+                record.update(status=status, evidence=ref, quote=quote, observation=observation,
+                              impact=impact, fix=fix, scenario=safe("scenario"), preconditions=safe("preconditions"),
+                              detection=safe("detection"))
+        seen[control] = record
+    return [seen.get(key) or {"control": key, "status": "unknown",
+                             "verification": "Obtain evidence specific to the scoped assessment objective."} for key in ids]
+
+
+def markdown(value):
+    text = str(value).replace("\n", " ").replace("\r", " ")
+    if SECRET.search(text):
+        return "[withheld by the local sensitive-pattern filter]"
+    text = re.sub(r"(?i)https?://\S+", "[external reference omitted]", text)
+    text = html.escape(text, quote=False)
+    return re.sub(r"([\\\x60*_{\[\]()!|$~])", r"\\\1", text)
+
+
+def render(case, pages, results, catalog, org_controls, omissions):
+    gaps = [row for row in results if row["status"] == "gap"]
+    unknowns = [row for row in results if row["status"] == "unknown"]
+    observed = len(results) - len(gaps) - len(unknowns)
+    marker = "SRA report reference " + case["id"]
+    out = [f"# {markdown(case['title'])} — Security Risk Assessment", "",
+           f"**Automated SRA draft. Security opinion and risk acceptance pending.** {marker}", "",
+           "## 1. Executive Summary", "",
+           f"Reviewed {len(pages)} project or baseline pages against {len(results)} selected NIST controls. "
+           f"Recorded {len(gaps)} candidate gaps, {observed} observations and {len(unknowns)} controls awaiting confirmation.",
+           "", "Overall residual risk: pending assessment against the organization's approved risk matrix.", "",
+           "### 1.1 Actions Table", "",
+           "| ID | Related risk / scenario | Required outcome | Owner / due | Closure evidence |",
+           "| --- | --- | --- | --- | --- |"]
+    for i, gap in enumerate(gaps, 1):
+        out.append(f"| A{i} | R{i}, TM{i}, {gap['control']} | {markdown(gap['fix'])} | To confirm | {markdown(gap['verification'])} |")
+    if not gaps:
+        out.append("| — | — | No sufficiently supported candidate gap in the sampled evidence | — | — |")
+    out += ["", "## 2. Scope and Boundaries", "",
+            "Assessment type: " + ("Architecture change" if case["type"] == "change" else "New project") + ".",
+            f"Control reference: NIST SP 800-53 / 800-53A {catalog.version}. Selection: " +
+            ("configured organization controls." if org_controls else "pilot subset; remaining catalog entries were outside this run."),
+            *[f"- {page['key']} {markdown(page['title'])} · revision {page['source_version']} · {page['role']}" for page in pages],
+            *[f"- {markdown(note)}" for note in omissions],
+            "", "## 3. System Overview", "",
+            "The statements below are sourced observations. Confirm system boundaries, environment and dependencies from the references."]
+    for row in (r for r in results if r["status"] == "observed"):
+        out.append(f"- {row['control']} · {markdown(row['observation'])} ({row['evidence']}).")
+    out += ["", "## 4. Risk Summary", "", "| ID | Risk event / impact | Inherent risk | Residual risk |",
+            "| --- | --- | --- | --- |"]
+    for i, gap in enumerate(gaps, 1):
+        out.append(f"| R{i} | {markdown(gap['impact'])} | Pending | Pending |")
+    if not gaps:
+        out.append("| — | No risk statement supported by the sampled sources | Pending | Pending |")
+    out += ["", "## 5. Control Gaps", ""]
+    for i, gap in enumerate(gaps, 1):
+        out += [f"### {gap['control']} · R{i}", "", markdown(gap["observation"]), "",
+                f"Evidence {gap['evidence']}: “{markdown(gap['quote'])}”", "", f"Recommendation: {markdown(gap['fix'])}", ""]
+    out += ["### Evidence still needed", ""]
+    out += [f"- **{row['control']}** {markdown(row['verification'])}" for row in unknowns]
+    if not unknowns:
+        out.append("No additional evidence requests were recorded in this run.")
+    out += ["", "## 6. Threat Model", ""]
+    for i, gap in enumerate(gaps, 1):
+        out += [f"- **TM{i} / {gap['control']}** {markdown(gap['scenario'] or gap['impact'])} "
+                f"Preconditions: {markdown(gap['preconditions'] or 'To verify')}. "
+                f"Detection: {markdown(gap['detection'] or 'To establish')}. Evidence: {gap['evidence']}."]
+    if not gaps:
+        out.append("No supported threat scenario was generated from the selected evidence.")
+    out += ["", "## 7. References", ""]
+    for page in pages:
+        out.append(f"- **{page['key']}** {markdown(page['title'])} · page {page['source_id']} · revision {page['source_version']} · {page['source']}")
+    return "\n".join(out) + "\n"
+
+
+class Pipeline:
+    def __init__(self, store, catalog, rovo, bedrock, *, parent="", read_children=True):
+        self.store, self.catalog, self.rovo, self.bedrock = store, catalog, rovo, bedrock
+        self.parent, self.read_children = parent, read_children
+        self.controls, self.org_controls = scope_controls(catalog)
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.lock = threading.Lock()
+        for case in store.list():
+            stage = case.get("job", {}).get("stage")
+            if stage in ACTIVE:
+                pending = case["job"]["write_attempted"]
+                self.update(case["id"], "uncertain" if pending else "failed",
+                            "Previous run stopped. Resume using the next available action.")
+
+    @property
+    def enabled(self):
+        return bool(self.rovo and self.bedrock)
+
+    def update(self, case_id, stage, message, **data):
+        with self.lock:
+            case = self.store.get(case_id)
+            def apply(current):
+                job = current["job"]
+                job.update(data)
+                event(job, stage, message)
+                return "automated_sra_" + stage
+            return self.store.edit(case_id, case["revision"], "SRA workflow", apply)
+
+    def schedule(self, cid):
+        need(self.enabled, "Configure approved private Rovo and Bedrock connectors to run an assessment.")
+        with self.lock:
+            case = self.store.get(cid)
+            need(case["job"]["stage"] not in ACTIVE, "This assessment is already running.")
+            need(case["job"]["stage"] not in ("published", "ready"), "The report is already ready.")
+            def queue(current):
+                current["job"]["error"] = ""
+                event(current["job"], "queued", "Assessment queued.")
+                return "automated_sra_queued"
+            self.store.edit(cid, case["revision"], "Local operator", queue)
+        self.pool.submit(self.run, cid)
+
+    def run(self, cid):
+        case = self.store.get(cid)
+        try:
+            if case["job"]["write_attempted"]:
+                self.publish(case, reconcile=True)
+                return
+            self.update(cid, "reading", "Reading the project page and permitted project documents.")
+            root = self.rovo.page(case["job"]["root"])
+            root["role"] = "current"
+            pages, omissions = [root], []
+            if self.read_children:
+                try:
+                    related = self.rovo.children(root["source_id"], limit=4)
+                except SRAError:
+                    related = []
+                    omissions.append("Related pages could not be discovered. The assessment relied on the configured project sources.")
+                for ident in related:
+                    try:
+                        child = self.rovo.page(ident)
+                        if child["parent_id"] != root["source_id"] or space_id(child) != space_id(root):
+                            omissions.append("Related page skipped because its project parent or space could not be confirmed.")
+                            continue
+                        if child["title"].startswith("Automated SRA — "):
+                            continue
+                        pages.append({**child, "role": "current"})
+                    except SRAError:
+                        omissions.append("A related page could not be read within the configured project scope.")
+            if case["job"]["prior"]:
+                prior = self.rovo.page(case["job"]["prior"])
+                need(prior["source_id"] != root["source_id"] and space_id(root) == space_id(prior),
+                     "Use a distinct prior architecture page from the same approved project space.")
+                pages.append({**prior, "role": "prior"})
+            for seq, page in enumerate(pages, 1):
+                page["key"] = f"E{seq}"
+            other = {"restricted", "highly restricted", "secret", "top secret"}
+            allow = {item.strip().casefold() for item in os.environ.get("SRA_ROVO_AI_CLASSES", "").split(",") if item.strip()}
+            def permitted(page):
+                category = page["classification"].casefold().strip()
+                return category not in other and (not allow or category in allow)
+            approved = [page for page in pages if permitted(page)]
+            if len(approved) < len(pages):
+                omissions.append("Restricted pages were excluded from inference and report references.")
+            material = excerpts(approved)
+            need(bool(material), "No usable excerpts remain in the approved project documents.")
+            self.update(cid, "assessing", "Comparing selected NIST controls with bounded project excerpts.",
+                        source_count=len(approved))
+            controls = [{"id": key, "title": self.catalog.controls[key]["title"],
+                         "objectives": self.catalog.controls[key]["objectives"][:3]} for key in self.controls]
+            result = self.bedrock.assess_documents(controls, material)
+            checks = validate(result, self.controls, material)
+            if any(len(page["text"]) > 3400 for page in approved):
+                omissions.append("Long pages were sampled. Review the original page for details outside the selected excerpts.")
+            report = render(case, approved, checks, self.catalog, self.org_controls, omissions)
+            fields = {"report": report, "space_id": space_id(root), "root_id": root["source_id"],
+                      "gap_count": sum(r["status"] == "gap" for r in checks),
+                      "unknown_count": sum(r["status"] == "unknown" for r in checks)}
+            if not self.parent:
+                self.update(cid, "ready", "Local draft ready. No write-back destination is configured.", **fields)
+            else:
+                case = self.update(cid, "writing", "Draft ready; checking the authorised Confluence destination.", **fields)
+                self.publish(case)
+        except SRAError as exc:
+            current = self.store.get(cid)
+            after_write = current["job"]["write_attempted"]
+            self.update(cid, "uncertain" if after_write else "failed", "The assessment needs attention.",
+                        error=str(exc))
+        except Exception:
+            current = self.store.get(cid)
+            self.update(cid, "uncertain" if current["job"]["write_attempted"] else "failed",
+                        "The assessment needs attention.",
+                        error="A connector returned an unexpected response. No automatic write retry was made.")
+
+    def publish(self, case, reconcile=False):
+        cid, job = case["id"], case["job"]
+        parent = self.rovo.page(self.parent)
+        need(space_id(parent) == job["space_id"] and bool(parent["space_id"]) and
+             (parent["source_id"] == job["root_id"] or parent["parent_id"] == job["root_id"]),
+             "The write-back parent must be the approved project page or its direct child in the same space.")
+        title = f"Automated SRA — {case['title']} ({cid})"
+        check = "SRA digest " + hashlib.sha256(job["report"].encode()).hexdigest()
+        material = job["report"] + "\n" + check + "\n"
+        require_clean(material)
+        existing = self.rovo.find_report(title, check, parent)
+        if existing:
+            self.update(cid, "published", "Existing matching Confluence report verified.", url=existing)
+            return
+        need(not reconcile, "A write was attempted. Search has not confirmed the exact report yet; no duplicate will be created.")
+        self.update(cid, "writing", "Authorized one-time create operation started.", write_attempted=True)
+        page = self.rovo.create_report(title, material, parent)
+        need(check in page["text"] and page["parent_id"] == parent["source_id"]
+             and page["space_id"] == parent["space_id"], "The created report or parent could not be verified.")
+        self.update(cid, "published", "Report written to and verified in Confluence.", url=page["source"])

@@ -1,0 +1,120 @@
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from sra.__main__ import Workbench
+from sra.automation import validate
+from sra.core import SRAError
+from sra.private import Bedrock, Rovo
+
+
+QUOTE = "A role-change event was recorded but no SIEM alert arrived."
+
+
+def document(ident, *, parent="", text="Design reviewed.", category=""):
+    return {"source_id": ident, "source_version": "3", "title": "Fixture " + ident,
+            "source": "https://confluence.example/wiki/pages/" + ident,
+            "space_id": "17", "space_key": "SRA", "parent_id": parent,
+            "classification": category, "text": text}
+
+
+class FlowTest(unittest.TestCase):
+    def wait(self, app, ident):
+        for _ in range(100):
+            job = app.store.get(ident)["job"]
+            if job["stage"] in ("published", "failed", "ready", "uncertain"):
+                return job
+            time.sleep(.01)
+        self.fail("The assessment did not reach a terminal stage.")
+
+    def run_case(self, temp, *, stop_write=False):
+        source = document("42", text=QUOTE + "\npassword=synthetic-test-credential")
+        rovo = Mock()
+        rovo.page_id.side_effect = lambda value: value
+        docs = {"42": source, "99": document("99", parent="42"),
+                "43": document("43", parent="42", text="Do not include classified page.", category="Restricted")}
+        rovo.page.side_effect = docs.__getitem__
+        rovo.children.return_value = ["43"]
+        rovo.find_report.return_value = None
+        def written(title, report, parent):
+            if stop_write:
+                raise SRAError("The synthetic transport stopped after submitting the request.")
+            return {**document("100", parent="99", text=report), "title": title}
+        rovo.create_report.side_effect = written
+        model = Mock()
+        model.assess_documents.return_value = {"assessments": [
+            {"control": "AU-6", "status": "gap", "evidence": "E1", "quote": QUOTE,
+             "observation": "Role changes were absent from detection.", "impact": "Incorrect roles can persist.",
+             "fix": "Route role-change events to SOC.", "verification": "Replay a role change and confirm SOC receipt."},
+            {"control": "AC-6", "status": "observed", "evidence": "E99", "quote": "Invented proof.",
+             "observation": "This should be rejected."},
+        ]}
+        app = Workbench(Path(temp) / "app.sqlite", rovo=rovo, bedrock=model, parent="99")
+        self.addCleanup(app.flow.pool.shutdown)
+        data = {"name": "Synthetic supplier project", "type": "new", "root": "42", "nonce": "1234567812345678"}
+        case = app.create_project(data)
+        return app, case["id"], rovo, model, data
+
+    def test_automated_assessment_filters_sensitive_lines_and_writes_private_report(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            app, cid, rovo, model, data = self.run_case(temp)
+            job = self.wait(app, cid)
+            self.assertEqual("published", job["stage"], job)
+            self.assertEqual(1, job["gap_count"])
+            self.assertGreater(job["unknown_count"], 0)
+            self.assertEqual(1, job["source_count"])
+            self.assertIn("## 7. References", job["report"])
+            self.assertIn("Automated SRA draft", job["report"])
+            self.assertNotIn("Invented proof", job["report"])
+            self.assertNotIn("password=", str(model.assess_documents.call_args))
+            self.assertNotIn("classified page", str(model.assess_documents.call_args))
+            same = app.create_project(data)
+            self.assertEqual(cid, same["id"])
+            rovo.create_report.assert_called_once()
+
+    def test_uncertain_write_reconciles_without_another_create(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            app, cid, rovo, model, _ = self.run_case(temp, stop_write=True)
+            self.assertEqual("uncertain", self.wait(app, cid)["stage"])
+            rovo.find_report.return_value = "https://confluence.example/wiki/pages/100"
+            app.flow.schedule(cid)
+            self.assertEqual("published", self.wait(app, cid)["stage"])
+            rovo.create_report.assert_called_once()
+            model.assess_documents.assert_called_once()
+
+    def test_a_prior_design_cannot_be_used_as_current_evidence(self):
+        result = validate({"assessments": [
+            {"control": "AU-6", "status": "observed", "evidence": "E2", "quote": QUOTE, "observation": "Old behaviour"}
+        ]}, ["AU-6"], [{"id": "E2", "role": "prior", "text": QUOTE}])
+        self.assertEqual("unknown", result[0]["status"])
+
+    def test_native_mcp_writes_only_with_private_flag_body_and_scoped_parent(self):
+        calls = []
+        class Fake:
+            def request(self, *, payload, extra_headers, response_id):
+                calls.append(payload)
+                method = payload["method"]
+                if method == "initialize":
+                    val = {"protocolVersion": "2025-06-18"}
+                elif method == "notifications/initialized":
+                    return {}, {}
+                elif method == "tools/list":
+                    keys = ("cloudId", "parent", "title", "contentType", "body", "draft", "private")
+                    val = {"tools": [{"name": "createConfluenceContent",
+                            "inputSchema": {"properties": {k: {} for k in keys}, "required": list(keys)}}]}
+                else:
+                    val = {"structuredContent": {"content": {"id": "100"}}}
+                return {"id": response_id, "result": val}, {"Mcp-Session-Id": "fixture"}
+        adapter = Rovo(Fake(), "test", "https://confluence.example", ["SRA"])
+        adapter.page = Mock(return_value=document("100", parent="99"))
+        adapter.create_report("Trial", "Synthetic", document("99"))
+        args = calls[-1]["params"]["arguments"]
+        self.assertIs(args["private"], True)
+        self.assertEqual({"spaceId": "17", "parentContentId": "99"}, args["parent"])
+        self.assertEqual({"format": "markdown", "value": "Synthetic"}, args["body"])
+
+
+if __name__ == "__main__":
+    unittest.main()

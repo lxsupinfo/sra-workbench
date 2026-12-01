@@ -1,0 +1,11 @@
+{
+  "revision": "5.2.0",
+  "source": "https://github.com/usnistgov/oscal-content/tree/f0de6d8d8c059d374f15e0ae07508d82e370fc1d/nist.gov/SP800-53/rev5/json",
+  "sha256": {
+    "HIGH.json": "e02a156a13f2ad6ef19ebddbbb1e05b7a867b66ceaac36001d816d02f8bb8341",
+    "LOW.json": "594765d9638597a2d107c872e59170b16118bccd3c54ac58ba68d49203dd7f35",
+    "MODERATE.json": "96882a57e2008a3ec1a3500d733a81251825858305f2c973a2d105f5a5918fde",
+    "PRIVACY.json": "2fef7e5b5cf0f90bf312a9ea856703808c8ced05b1c1ad70b35316c1cd6f3ad3",
+    "catalog.json": "1cbaf5f25aa1c70610324e278323f1d3be380b9183a0e1f44074976d5da55291"
+  }
+}
