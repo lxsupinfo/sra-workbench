@@ -1,0 +1,144 @@
+"""Select bounded, attributable evidence across each whole approved document."""
+
+import re
+
+from .private import SECRET
+
+WINDOW_LIMIT = 2800
+BATCH_CONTROLS = 8
+BATCH_EXCERPTS = 6
+STOP = set("""
+a an and are as at be by for from has have in into is it its of on or our that the their them this
+to use used using was were when where which will with ensure determine organization organizational
+system systems defined control controls information security required requirement assessment objective
+""".split())
+FAMILY_TERMS = {
+    "AC": "privileged privilege role roles permission access account entitlement authorization separation",
+    "AT": "training awareness exercise education completion",
+    "AU": "audit events event log logs logging siem monitoring alert alerts review retention trail operator",
+    "CA": "assurance assessment evidence verification test testing monitor authorization finding",
+    "CM": "configuration baseline change release approval version deployment hardening",
+    "CP": "backup restore recovery failover resilience continuity disaster rto rpo",
+    "IA": "identity authentication mfa federation sso credential identity-provider",
+    "IR": "incident escalation response containment soc playbook",
+    "MA": "maintenance approval diagnostic remote maintenance",
+    "MP": "media export retention disposal removable",
+    "PE": "physical facility badge visitor environmental hosting",
+    "PL": "plan boundary constraints security profile",
+    "PM": "policy governance program ownership metrics",
+    "PS": "personnel termination offboarding screening",
+    "PT": "privacy personal consent processing minimization",
+    "RA": "risk vulnerability scan severity scoring exposure",
+    "SA": "supplier vendor third-party dependency build security assurance",
+    "SC": "network encryption key tls transport trust ingress egress segmentation boundary kms",
+    "SI": "finding detection monitoring alert patch integrity malware anomaly remediation",
+    "SR": "supply supplier vendor provenance dependency acquisition",
+}
+
+
+def words(text):
+    return {word for word in re.findall(r"[a-z0-9][a-z0-9-]{2,}", text.casefold()) if word not in STOP}
+
+
+def evidence_windows(pages):
+    records = {}
+    for page in pages:
+        run = []
+        size = first = last = sequence = 0
+
+        def flush():
+            nonlocal run, size, sequence
+            body = "\n".join(run)
+            text = body.strip()
+            run, size = [], 0
+            if not text:
+                return
+            leading = body[:len(body) - len(body.lstrip())].count("\n")
+            sequence += 1
+            ident = page["key"] if sequence == 1 else f"{page['key']}.{sequence}"
+            records[ident] = {
+                "id": ident, "page": page["key"], "page_id": page["source_id"],
+                "version": page["source_version"], "line_start": first + leading, "line_end": last,
+                "role": page["role"], "text": text,
+            }
+
+        for number, line in enumerate(page["text"].splitlines(), 1):
+            if SECRET.search(line):
+                flush()
+                continue
+            if len(line) > WINDOW_LIMIT:
+                flush()
+                first = last = number
+                for start in range(0, len(line), WINDOW_LIMIT - 160):
+                    run = [line[start:start + WINDOW_LIMIT]]
+                    flush()
+                    if start + WINDOW_LIMIT >= len(line):
+                        break
+                continue
+            if size + len(line) + 1 > WINDOW_LIMIT:
+                flush()
+            if not run:
+                first = number
+            last = number
+            run.append(line)
+            size += len(line) + 1
+        flush()
+    return records
+
+
+def plan(catalog, ids, pages):
+    windows = evidence_windows(pages)
+    keywords = {ident: words(data["text"]) for ident, data in windows.items()}
+    current = [row for row in windows.values() if row["role"] == "current"]
+    previous = [row for row in windows.values() if row["role"] == "prior"]
+    if not current:
+        return [], windows
+    batches = []
+    for start in range(0, len(ids), BATCH_CONTROLS):
+        group = ids[start:start + BATCH_CONTROLS]
+        controls, all_terms, by_control = [], set(), {}
+        for key in group:
+            entry = catalog.controls[key]
+            objective = entry["objectives"][:3]
+            specific = words(entry["title"] + " " + " ".join(objective))
+            family = words(FAMILY_TERMS.get(key.split("-")[0], ""))
+            all_terms |= specific | family
+
+            def relevance(row):
+                terms = keywords[row["id"]]
+                return 3 * len(terms & specific) + len(terms & family)
+
+            by_control[key] = sorted(current, key=relevance, reverse=True)
+            controls.append({"id": key, "title": entry["title"], "objectives": objective})
+
+        chosen = []
+        max_current = BATCH_EXCERPTS - bool(previous)
+        # Cover different controls before adding additional excerpts for any one control.
+        for rank in range(min(2, len(current))):
+            for key in group:
+                winner = by_control[key][rank]
+                if len(chosen) < max_current and winner not in chosen:
+                    chosen.append(winner)
+        if previous:
+            chosen.append(max(previous, key=lambda row: len(keywords[row["id"]] & all_terms)))
+        for item in controls:
+            item["suggested_evidence"] = [row["id"] for row in by_control[item["id"]] if row in chosen][:2]
+        batches.append((controls, [{k: row[k] for k in ("id", "role", "text")} for row in chosen]))
+    return batches, windows
+
+
+def evidence_location(row, windows, key="evidence"):
+    ident = row.get(key, "")
+    source = windows.get(ident)
+    if not source:
+        return ident
+    low = source["line_start"]
+    quote = row.get(key.removesuffix("evidence") + "quote", "")
+    position = source["text"].find(quote) if quote else -1
+    if position >= 0:
+        low += source["text"].count("\n", 0, position)
+        high = low + quote.count("\n")
+    else:
+        high = source["line_end"]
+    lines = str(low) if low == high else f"{low}–{high}"
+    return f"{ident} · page {source['page_id']} v{source['version']} · extracted lines {lines}"

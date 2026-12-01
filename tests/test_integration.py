@@ -29,7 +29,7 @@ class FlowTest(unittest.TestCase):
             time.sleep(.01)
         self.fail("The assessment did not reach a terminal stage.")
 
-    def run_case(self, temp, *, stop_write=False):
+    def run_case(self, temp, *, stop_write=False, failed_batch="", write_parent="99"):
         source = document("42", text=QUOTE + "\npassword=synthetic-test-credential")
         rovo = Mock()
         rovo.page_id.side_effect = lambda value: value
@@ -41,17 +41,24 @@ class FlowTest(unittest.TestCase):
         def written(title, report, parent):
             if stop_write:
                 raise SRAError("The synthetic transport stopped after submitting the request.")
-            return {**document("100", parent="99", text=report), "title": title}
+            return {**document("100", parent=parent["source_id"], text=report), "title": title}
         rovo.create_report.side_effect = written
         model = Mock()
-        model.assess_documents.return_value = {"assessments": [
+        examples = [
             {"control": "AU-6", "status": "gap", "evidence": "E1", "quote": QUOTE,
              "observation": "Role changes were absent from detection.", "impact": "Incorrect roles can persist.",
              "fix": "Route role-change events to SOC.", "verification": "Replay a role change and confirm SOC receipt."},
             {"control": "AC-6", "status": "observed", "evidence": "E99", "quote": "Invented proof.",
              "observation": "This should be rejected."},
-        ]}
-        app = Workbench(Path(temp) / "app.sqlite", rovo=rovo, bedrock=model, parent="99")
+        ]
+        def assess(controls, excerpts):
+            ids = {item["id"] for item in controls}
+            if failed_batch == "all" or failed_batch in ids:
+                raise SRAError("The synthetic Bedrock batch was denied.")
+            return {"assessments": [{"control": key, "status": "unknown"} for key in ids]
+                    + [row for row in examples if row["control"] in ids]}
+        model.assess_documents.side_effect = assess
+        app = Workbench(Path(temp) / "app.sqlite", rovo=rovo, bedrock=model, parent=write_parent)
         self.addCleanup(app.flow.pool.shutdown)
         data = {"name": "Synthetic supplier project", "type": "new", "root": "42", "nonce": "1234567812345678"}
         case = app.create_project(data)
@@ -78,11 +85,38 @@ class FlowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
             app, cid, rovo, model, _ = self.run_case(temp, stop_write=True)
             self.assertEqual("uncertain", self.wait(app, cid)["stage"])
+            calls_before_retry = model.assess_documents.call_count
             rovo.find_report.return_value = "https://confluence.example/wiki/pages/100"
             app.flow.schedule(cid)
             self.assertEqual("published", self.wait(app, cid)["stage"])
             rovo.create_report.assert_called_once()
-            model.assess_documents.assert_called_once()
+            self.assertEqual(calls_before_retry, model.assess_documents.call_count)
+
+    def test_partial_batch_failure_is_disclosed_in_the_draft(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            app, cid, rovo, _, _ = self.run_case(temp, failed_batch="CP-9")
+            job = self.wait(app, cid)
+            self.assertEqual("published", job["stage"])
+            self.assertEqual(1, job["gap_count"])
+            self.assertEqual(15, job["unknown_count"])
+            self.assertIn("No model assessment was returned for CP-9", job["report"])
+
+    def test_total_bedrock_failure_does_not_create_a_report(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            app, cid, rovo, _, _ = self.run_case(temp, failed_batch="all")
+            job = self.wait(app, cid)
+            self.assertEqual("failed", job["stage"])
+            self.assertIn("did not complete any assessment batch", job["error"])
+            self.assertFalse(job["report"])
+            rovo.create_report.assert_not_called()
+
+    def test_project_write_mode_uses_the_verified_project_root(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {}, clear=True):
+            app, cid, rovo, _, _ = self.run_case(temp, write_parent="project")
+            job = self.wait(app, cid)
+            self.assertEqual("published", job["stage"])
+            self.assertEqual("42", job["write_parent_id"])
+            self.assertEqual("42", rovo.create_report.call_args.args[2]["source_id"])
 
     def test_a_prior_design_cannot_be_used_as_current_evidence(self):
         result = validate({"assessments": [

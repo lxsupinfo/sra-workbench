@@ -29,7 +29,7 @@ docker compose exec workbench python -m sra access-code
 | `SRA_ROVO_SITE` / `SRA_ROVO_CLOUD_ID` | Confluence Cloud 站点（作为证据引用）和公司站点 ID。工作台不会直接连接该站点的公网 URL。 |
 | `SRA_ROVO_SPACES` / `SRA_ROVO_SPACE_IDS` | 用空格分隔的批准空间 key，及可选空间 ID。Rovo 返回的空间元数据需与配置匹配。 |
 | `SRA_ROVO_AI_CLASSES` | 可选的逗号分隔分类允许列表；启用后，未知分类也会从推理输入排除。 |
-| `SRA_ROVO_WRITE_PARENT` | 经批准的数值父页面 ID。父页须是当前项目主页或其直属子页，并且处于同一空间。留空时只产生本地报告。 |
+| `SRA_ROVO_WRITE_PARENT` | 经批准的数值父页面 ID，须是当前项目主页或同一空间中的直属子页。填 `project` 时，在每个获准项目的主页下生成报告。留空时只产生本地报告。 |
 | `SRA_BEDROCK_URL` / `SRA_BEDROCK_TLS_NAME` | 公司 Bedrock Converse 网关，固定为 `https://172.30.231.11:<端口>`；也可指定网关提供的固定 Converse 兼容路径。使用根路径时调用 `/model/{modelId}/converse`。 |
 | `SRA_BEDROCK_MODEL_ID` | 公司批准的 Bedrock 模型 ID。模型和区域选择由公司管理。 |
 | `SRA_CONTROL_IDS` | 经批准的项目控制清单。留空使用 16 项试点清单，并明确报告覆盖范围。完整 NIST 5.2.0 目录随镜像打包。 |
@@ -44,15 +44,15 @@ docker network connect --ip 172.30.231.11 sra-workbench-private COMPANY_BEDROCK_
 docker compose up -d --pull never --wait
 ```
 
-**Rovo 以你的公司授权身份运行**。读工具需要 `searchConfluence` 和 `getConfluenceContent`，写回还需要 `createConfluenceContent`，以及它对 `private: true` 的支持。工作台通过预先授权的桥调用 MCP，无内置公网 OAuth 流程。桥须确认调用者是你本人、公司策略允许将源证据用于指定的 Bedrock 和父页。写回为普通可访问的 Confluence 页面，仅创建者可见，正文保留未签核标识。它不修改源页面或调用权限编辑工具。任何公网 MCP URL、AWS Console URL 或无私网路由的 Bedrock URL 都不能直接填入。
+**Rovo 以你的公司授权身份运行**。读工具需要 `searchConfluence` 和 `getConfluenceContent`，写回还需要 `createConfluenceContent`，以及它对 `private: true` 的支持。工作台通过预先授权的桥调用 MCP，无内置公网 OAuth 流程。桥须确认调用者是你本人、公司策略允许将源证据用于指定的 Bedrock 和父页。工作台请求创建私密页面，正文保留未签核标识。用试点页面确认可见范围符合你们的访问规则。
 
 公司桥需要认证时，使用公司批准的凭证机制，把专用令牌分别挂为 `private/rovo.token` 和 `private/bedrock.token`，设 `SRA_ROVO_TOKEN_FILE` 和 `SRA_BEDROCK_TOKEN_FILE` 指向容器内的 `/run/sra-secrets/…`。确保租户批准的 UID 10001 能读取，只读挂载。不要把令牌写在网址、`.env`、项目页或报告里。原生 Bedrock 私网 TCP 桥可选启用区域 SigV4，配置 `SRA_BEDROCK_SIGN_REGION` 和 `SRA_BEDROCK_STS_FILE`（含 AccessKeyId、SecretAccessKey、SessionToken、Expiration 的公司短期 STS JSON）；应用不会主动调用 AWS STS 取凭证。首选公司已管理的 Bedrock 网关；原生签名尚需对公司私网端点验收。
 
 ## 3. 工作台具体做什么
 
 - 读取项目主页、同一空间且父页可确认的直属子页；架构变更还读取单独的旧架构页。保留页面 ID、版本与引用。附件、宏内部内容和其他空间不自动抓取。
-- 按范围提取短片段。明显的凭证和邮件地址所在行会跳过，受限制的分类不进入推理。只发送项目所选控制及摘录，不发送整个文库。本地过滤是补充，公司桥及 Bedrock 仍受你们既有 DLP 管控。
-- 生成候选发现、业务影响、整改办法和可验证的关闭标准。找不到原文引用的结果改为待确认。预计风险和公司正式接受决定保留待确认。
+- 在获准正文的所有位置查找与控制相关的证据。按批发送选定摘录和控制，每批最多八项控制、六段摘录和 16,800 个正文字符。明显的凭证和邮件地址所在行会跳过，受限制的分类不进入推理。本地过滤是补充，公司桥及 Bedrock 仍受你们既有 DLP 管控。
+- 生成候选发现、业务影响、整改办法和关闭测试。引用定位到页面版本和本地提取文本的行号。缺少证据或当前资料相互冲突时，列出需要补的证据。架构变更只有在前后均能引用原文时才列为差异。风险评级和接受决定保留待确认。
 - 每次只创建一份私密报告。写入结果不确定时，**Check for the existing Confluence page** 仅查找并核实同一报告，不发起第二次创建。
 - 原始页面在处理时进入内存，持久化项目状态、报告和用于引用的有限摘录。数据卷应放在公司批准且受加密保护的存储、备份和删除策略内。
 
@@ -60,7 +60,13 @@ docker compose up -d --pull never --wait
 
 离线镜像运行不拉取任何包。初始化后网络只有已建立连接和配置的两个固定目标端口允许出站；DNS、未配置端口和外部路由均不开放。独立容器运维人员能改动运行环境；公司连接器的下游路由必须由公司控制并确认未走外部。
 
-已用合成 HTTPS Rovo / Bedrock 接口验证流程。真实 OAuth 授权、公司桥的 MCP 返回格式、私网链路及真实账号写权限需要在授权的公司试点空间做一次验收。
+已用合成 HTTPS Rovo / Bedrock 接口验证流程。配置好公司连接后，先用试点项目的页面 ID 运行：
+
+```sh
+docker compose exec workbench python -m sra doctor --project-page 123456789
+```
+
+命令会检查项目读权限、Bedrock 是否能返回固定测试 JSON，以及配置写回时的目标、搜索和私密创建能力。这个检查不会把项目正文发给 Bedrock，也不会创建页面。在工作台发起一次获准的试点评估即可实测报告写权限及可见范围。
 
 - [Rovo MCP 工具](https://developer.atlassian.com/cloud/rovo-mcp/guides/supported-tools/)
 - [Bedrock Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)

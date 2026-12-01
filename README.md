@@ -13,8 +13,8 @@ The source release can be built for `linux/amd64` or `linux/arm64`. The first bu
 ```sh
 # Use linux/amd64 for Intel/AMD, or replace it with linux/arm64 for Apple Silicon.
 docker build --platform linux/amd64 -f Dockerfile.base -t sra-workbench-approved-base:latest .
-docker build --platform linux/amd64 --pull=false --network=none -t sra-workbench-corporate:1.0 .
-docker save -o sra-workbench-docker.tar sra-workbench-corporate:1.0
+docker build --platform linux/amd64 --pull=false --network=none -t sra-workbench-corporate:1.1 .
+docker save -o sra-workbench-docker.tar sra-workbench-corporate:1.1
 ```
 
 On the target computer, use the same source directory and the approved image archive.
@@ -31,18 +31,19 @@ Open [http://127.0.0.1:28765](http://127.0.0.1:28765) and enter the local access
 
 Copy `.env.example` to `.env`. Follow the [connector guide](docs/zh-CN.md) to configure company-approved private Rovo MCP and Bedrock Converse bridges. Defaults allow no connector traffic. The application accepts only the configured private Docker endpoints and verifies TLS when configured. It does not bypass corporate DLP or use a public fallback. Your organisation must approve the bridge and control where it sends data downstream.
 
-With both connectors configured, the workbench reads the project page and up to four direct child pages. A change assessment also reads the nominated architecture baseline. It sends limited source excerpts to Bedrock and records evidence gaps explicitly. Without a write-back parent it saves the draft locally. With a configured, verified destination it creates one private Confluence page per assessment. The generated draft records candidate findings and evidence requests. Formal risk acceptance and sign-off belong to your organisation's approval process.
+With both connectors configured, the workbench reads the project page and up to four direct child pages. A change assessment also reads the nominated architecture baseline. It selects evidence across each eligible page and sends up to six excerpts of 2,800 characters per batch of eight controls. Source quotes resolve to the actual page ID, revision and line in the extracted text. The draft records candidate findings, concrete closure tests, unresolved evidence and supported comparisons against the baseline. Without a write-back parent the draft is kept locally. Configure a fixed approved parent ID or opt in to `SRA_ROVO_WRITE_PARENT=project` to request a private report below each assessed project page. Formal risk acceptance and sign-off belong to your organisation's approval process.
 
 The bundled NIST 5.2.0 catalog and assessment procedures are public reference material. The default policy selects a 16-control pilot subset. Use `SRA_CONTROL_IDS` to select the approved organisational scope.
 
 ## Run checks
 
 ```sh
+docker compose exec workbench python -m sra doctor --project-page 123456789
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 docker compose config --quiet
 ```
 
-The synthetic suite covers evidence grounding, blocked credential patterns, a blocked public endpoint and idempotent write-back after an uncertain response. Your real Confluence and Bedrock bridges require their own acceptance check.
+The first command checks versioned project reads, Bedrock using a fixed synthetic JSON payload, and the destination and advertised private-create tool when write-back is enabled. It performs no write. A trial assessment in an approved project verifies actual write permissions and report visibility. The synthetic suite covers late-page evidence, conflicting documents, baseline comparisons, partial and total model failures, sensitive-pattern filtering and idempotent write-back.
 
 ## License
 

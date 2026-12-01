@@ -1,6 +1,6 @@
 services:
   network_guard:
-    image: ${SRA_IMAGE:-sra-workbench-corporate:1.0}
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.1}
     pull_policy: never
     user: "0:0"
     entrypoint: ["/app/network-lockdown.sh"]
@@ -33,7 +33,7 @@ services:
         ipv4_address: 172.30.231.2
 
   workbench:
-    image: ${SRA_IMAGE:-sra-workbench-corporate:1.0}
+    image: ${SRA_IMAGE:-sra-workbench-corporate:1.1}
     pull_policy: never
     command: ["serve", "--container", "--port", "8765", "--browser-port", "${SRA_PORT:-28765}"]
     environment:

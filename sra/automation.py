@@ -1,12 +1,11 @@
 import hashlib
 import html
-import json
 import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlsplit
 
+from .assessment import evidence_location, plan
 from .catalog import control_id
 from .core import SRAError, create_case, field, need, now
 from .private import SECRET, require_clean
@@ -50,18 +49,8 @@ def space_id(page):
     return page.get("space_id") or page.get("space_key", "")
 
 
-def excerpts(pages):
-    output = []
-    for page in pages:
-        clean = []
-        for line in page["text"].splitlines():
-            if SECRET.search(line):
-                continue
-            clean.append(line[:1000])
-        text = "\n".join(clean).strip()[:3400]
-        if text:
-            output.append({"id": page["key"], "role": page["role"], "text": text})
-    return output
+def controls_without_evidence(ids, request):
+    return [{"control": key, "status": "unknown", "verification": request} for key in ids]
 
 
 def validate(rows, ids, allowed):
@@ -72,23 +61,39 @@ def validate(rows, ids, allowed):
         if not isinstance(raw, dict) or raw.get("control") not in ids:
             continue
         control = raw["control"]
-        if control in seen:
+        if control in seen and seen[control]["status"] != "unknown":
             continue
+
         def safe(key, cap=480):
             value = raw.get(key, "")
             return value.strip()[:cap] if isinstance(value, str) and not SECRET.search(value) else ""
-        ref, quote = safe("evidence", 20), safe("quote", 380)
-        source = sources.get(ref)
+
+        def citation(ref_key, quote_key, role):
+            ref, quote = safe(ref_key, 30), safe(quote_key, 381)
+            source = sources.get(ref)
+            if source and source["role"] == role and 12 <= len(quote) <= 380 and quote in source["text"]:
+                return {ref_key: ref, quote_key: quote}
+            return {}
+
         status = raw.get("status")
+        current = citation("evidence", "quote", "current")
+        observation, impact, fix = safe("observation"), safe("impact"), safe("fix")
         record = {"control": control, "status": "unknown",
                   "verification": safe("verification") or "Confirm the control with configuration, a test result or an owner attestation."}
-        if status in ("gap", "observed") and source and quote and quote in source["text"] and source["role"] != "prior":
-            observation, impact, fix = safe("observation"), safe("impact"), safe("fix")
-            if observation and (status == "observed" or (impact and fix and safe("verification"))):
-                record.update(status=status, evidence=ref, quote=quote, observation=observation,
-                              impact=impact, fix=fix, scenario=safe("scenario"), preconditions=safe("preconditions"),
-                              detection=safe("detection"))
+        if current and observation:
+            if status == "observed" or (status == "gap" and impact and fix and safe("verification")):
+                record.update(current, status=status, observation=observation, impact=impact, fix=fix,
+                              scenario=safe("scenario"), preconditions=safe("preconditions"), detection=safe("detection"))
+            elif status == "conflict":
+                other = citation("other_evidence", "other_quote", "current")
+                if other and other["other_quote"] != current["quote"]:
+                    record.update(current, **other, status=status, observation=observation)
+            if record["status"] in ("gap", "observed") and safe("change"):
+                prior = citation("prior_evidence", "prior_quote", "prior")
+                if prior and prior["prior_quote"] != current["quote"]:
+                    record.update(prior, change=safe("change"))
         seen[control] = record
+    need(bool(seen), "Bedrock returned no assessment for the requested controls.")
     return [seen.get(key) or {"control": key, "status": "unknown",
                              "verification": "Obtain evidence specific to the scoped assessment objective."} for key in ids]
 
@@ -102,16 +107,22 @@ def markdown(value):
     return re.sub(r"([\\\x60*_{\[\]()!|$~])", r"\\\1", text)
 
 
-def render(case, pages, results, catalog, org_controls, omissions):
+def render(case, pages, results, catalog, org_controls, omissions, windows):
     gaps = [row for row in results if row["status"] == "gap"]
     unknowns = [row for row in results if row["status"] == "unknown"]
-    observed = len(results) - len(gaps) - len(unknowns)
+    conflicts = [row for row in results if row["status"] == "conflict"]
+    observed = [row for row in results if row["status"] == "observed"]
+
+    def cited(row, ref="evidence", quote="quote"):
+        return f"{evidence_location(row, windows, ref)} — “{markdown(row[quote])}”"
+
     marker = "SRA report reference " + case["id"]
     out = [f"# {markdown(case['title'])} — Security Risk Assessment", "",
            f"**Automated SRA draft. Security opinion and risk acceptance pending.** {marker}", "",
            "## 1. Executive Summary", "",
            f"Reviewed {len(pages)} project or baseline pages against {len(results)} selected NIST controls. "
-           f"Recorded {len(gaps)} candidate gaps, {observed} observations and {len(unknowns)} controls awaiting confirmation.",
+           f"Recorded {len(gaps)} candidate gaps, {len(observed)} documented observations and "
+           f"{len(unknowns) + len(conflicts)} controls awaiting confirmation ({len(conflicts)} with conflicting evidence).",
            "", "Overall residual risk: pending assessment against the organization's approved risk matrix.", "",
            "### 1.1 Actions Table", "",
            "| ID | Related risk / scenario | Required outcome | Owner / due | Closure evidence |",
@@ -128,22 +139,44 @@ def render(case, pages, results, catalog, org_controls, omissions):
             *[f"- {markdown(note)}" for note in omissions],
             "", "## 3. System Overview", "",
             "The statements below are sourced observations. Confirm system boundaries, environment and dependencies from the references."]
-    for row in (r for r in results if r["status"] == "observed"):
-        out.append(f"- {row['control']} · {markdown(row['observation'])} ({row['evidence']}).")
-    out += ["", "## 4. Risk Summary", "", "| ID | Risk event / impact | Inherent risk | Residual risk |",
-            "| --- | --- | --- | --- |"]
+    for row in observed:
+        out.append(f"- **{row['control']}** {markdown(row['observation'])} · {cited(row)}")
+    if case["type"] == "change":
+        out += ["", "### Documented architecture changes", ""]
+        changes = [row for row in results if row.get("change")]
+        for row in changes:
+            out += [f"- **{row['control']}** {markdown(row['change'])}",
+                    f"  - Prior: {cited(row, 'prior_evidence', 'prior_quote')}",
+                    f"  - Current: {cited(row)}"]
+        if not changes:
+            out.append("The assessment could not verify a control-relevant change from paired prior and current excerpts.")
+    out += ["", "## 4. Risk Summary", "", "| ID | Risk event | Business impact | Inherent risk | Residual risk |",
+            "| --- | --- | --- | --- | --- |"]
     for i, gap in enumerate(gaps, 1):
-        out.append(f"| R{i} | {markdown(gap['impact'])} | Pending | Pending |")
+        out.append(f"| R{i} | {markdown(gap['scenario'] or gap['observation'])} | {markdown(gap['impact'])} | Pending | Pending |")
     if not gaps:
-        out.append("| — | No risk statement supported by the sampled sources | Pending | Pending |")
+        out.append("| — | No risk statement supported by the sampled sources | — | Pending | Pending |")
     out += ["", "## 5. Control Gaps", ""]
     for i, gap in enumerate(gaps, 1):
         out += [f"### {gap['control']} · R{i}", "", markdown(gap["observation"]), "",
-                f"Evidence {gap['evidence']}: “{markdown(gap['quote'])}”", "", f"Recommendation: {markdown(gap['fix'])}", ""]
+                f"Evidence: {cited(gap)}", "", f"Recommendation: {markdown(gap['fix'])}", "",
+                f"Verify closure: {markdown(gap['verification'])}", ""]
+    if conflicts:
+        out += ["### Conflicting evidence", ""]
+        for row in conflicts:
+            out += [f"- **{row['control']}** {markdown(row['observation'])}",
+                    f"  - {cited(row)}", f"  - {cited(row, 'other_evidence', 'other_quote')}",
+                    f"  - To resolve: {markdown(row['verification'])}", ""]
     out += ["### Evidence still needed", ""]
     out += [f"- **{row['control']}** {markdown(row['verification'])}" for row in unknowns]
     if not unknowns:
         out.append("No additional evidence requests were recorded in this run.")
+    states = {"gap": "Candidate gap", "observed": "Documented observation",
+              "unknown": "Evidence needed", "conflict": "Conflicting evidence"}
+    out += ["", "### Assessment coverage", "", "| Control | Result | Evidence |", "| --- | --- | --- |"]
+    for row in results:
+        refs = ", ".join(evidence_location(row, windows, key) for key in ("evidence", "other_evidence") if row.get(key))
+        out.append(f"| {row['control']} | {states[row['status']]} | {refs or '—'} |")
     out += ["", "## 6. Threat Model", ""]
     for i, gap in enumerate(gaps, 1):
         out += [f"- **TM{i} / {gap['control']}** {markdown(gap['scenario'] or gap['impact'])} "
@@ -151,7 +184,7 @@ def render(case, pages, results, catalog, org_controls, omissions):
                 f"Detection: {markdown(gap['detection'] or 'To establish')}. Evidence: {gap['evidence']}."]
     if not gaps:
         out.append("No supported threat scenario was generated from the selected evidence.")
-    out += ["", "## 7. References", ""]
+    out += ["", "## 7. References", "", "Excerpt locations use line numbers from the locally extracted page text.", ""]
     for page in pages:
         out.append(f"- **{page['key']}** {markdown(page['title'])} · page {page['source_id']} · revision {page['source_version']} · {page['source']}")
     return "\n".join(out) + "\n"
@@ -240,20 +273,29 @@ class Pipeline:
             approved = [page for page in pages if permitted(page)]
             if len(approved) < len(pages):
                 omissions.append("Restricted pages were excluded from inference and report references.")
-            material = excerpts(approved)
-            need(bool(material), "No usable excerpts remain in the approved project documents.")
+            batches, windows = plan(self.catalog, self.controls, approved)
+            need(bool(batches), "No usable current-state excerpts remain in the approved project documents.")
             self.update(cid, "assessing", "Comparing selected NIST controls with bounded project excerpts.",
                         source_count=len(approved))
-            controls = [{"id": key, "title": self.catalog.controls[key]["title"],
-                         "objectives": self.catalog.controls[key]["objectives"][:3]} for key in self.controls]
-            result = self.bedrock.assess_documents(controls, material)
-            checks = validate(result, self.controls, material)
-            if any(len(page["text"]) > 3400 for page in approved):
-                omissions.append("Long pages were sampled. Review the original page for details outside the selected excerpts.")
-            report = render(case, approved, checks, self.catalog, self.org_controls, omissions)
+            checks, failures, selected = [], [], set()
+            for controls, material in batches:
+                codes = [item["id"] for item in controls]
+                selected.update(item["id"] for item in material)
+                try:
+                    result = self.bedrock.assess_documents(controls, material)
+                    checks.extend(validate(result, codes, material))
+                except SRAError as exc:
+                    failures.append(str(exc))
+                    omissions.append("No model assessment was returned for " + ", ".join(codes) + ".")
+                    checks.extend(controls_without_evidence(codes, "Rerun this control after resolving the Bedrock batch failure."))
+            if len(failures) == len(batches):
+                raise SRAError("Bedrock did not complete any assessment batch. " + failures[0])
+            if len(selected) < len(windows):
+                omissions.append(f"Reviewed {len(selected)} of {len(windows)} eligible excerpts selected for the controls in scope.")
+            report = render(case, approved, checks, self.catalog, self.org_controls, omissions, windows)
             fields = {"report": report, "space_id": space_id(root), "root_id": root["source_id"],
                       "gap_count": sum(r["status"] == "gap" for r in checks),
-                      "unknown_count": sum(r["status"] == "unknown" for r in checks)}
+                      "unknown_count": sum(r["status"] in ("unknown", "conflict") for r in checks)}
             if not self.parent:
                 self.update(cid, "ready", "Local draft ready. No write-back destination is configured.", **fields)
             else:
@@ -272,7 +314,8 @@ class Pipeline:
 
     def publish(self, case, reconcile=False):
         cid, job = case["id"], case["job"]
-        parent = self.rovo.page(self.parent)
+        target = job.get("write_parent_id") or (job["root_id"] if self.parent == "project" else self.parent)
+        parent = self.rovo.page(target)
         need(space_id(parent) == job["space_id"] and bool(parent["space_id"]) and
              (parent["source_id"] == job["root_id"] or parent["parent_id"] == job["root_id"]),
              "The write-back parent must be the approved project page or its direct child in the same space.")
@@ -285,7 +328,8 @@ class Pipeline:
             self.update(cid, "published", "Existing matching Confluence report verified.", url=existing)
             return
         need(not reconcile, "A write was attempted. Search has not confirmed the exact report yet; no duplicate will be created.")
-        self.update(cid, "writing", "Authorized one-time create operation started.", write_attempted=True)
+        self.update(cid, "writing", "Authorized one-time create operation started.",
+                    write_attempted=True, write_parent_id=parent["source_id"])
         page = self.rovo.create_report(title, material, parent)
         need(check in page["text"] and page["parent_id"] == parent["source_id"]
              and page["space_id"] == parent["space_id"], "The created report or parent could not be verified.")

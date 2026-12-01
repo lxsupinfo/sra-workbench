@@ -12,6 +12,7 @@ from . import views
 from .automation import Pipeline, new_assessment
 from .catalog import Catalog
 from .core import SRAError, Store, field, need
+from .diagnostics import check_connectors
 from .private import Bedrock, Rovo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,10 +226,18 @@ def main():
     web.add_argument("--browser-port", type=int, default=0)
     web.add_argument("--container", action="store_true")
     commands.add_parser("access-code")
+    doctor = commands.add_parser("doctor", help="Check configured private SRA connectors without writing a page.")
+    doctor.add_argument("--project-page", required=True, help="A page ID or canonical URL in an approved space.")
     args = parser.parse_args()
     try:
         if args.command == "access-code":
             print(ensure_access_code(args.db.parent))
+        elif args.command == "doctor":
+            rows = check_connectors(Rovo.configured(), Bedrock.configured(), args.project_page,
+                                    parent=os.environ.get("SRA_ROVO_WRITE_PARENT", ""))
+            for row in rows:
+                print(f"{row['result']:4} {row['name']} — {row['detail']}")
+            return int(any(row["result"] == "FAIL" for row in rows))
         else:
             serve(args.db, args.port, args.browser_port, args.container)
     except SRAError as exc:

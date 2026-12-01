@@ -4,3 +4,5 @@ __pycache__/
 .env.*
 !.env.example
 *.sqlite*
+private/*
+!private/README.md
