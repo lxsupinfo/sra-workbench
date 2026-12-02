@@ -152,6 +152,22 @@ def evidence_request_status(request):
     return label + (" before decision" if request["decision_check"] else "")
 
 
+def control_gap_cells(risk, windows):
+    identifiers = ", ".join([*risk["controls"], *risk["framework"]])
+    if risk.get("pending_controls"):
+        pending = "Mapping pending for " + ", ".join(risk["pending_controls"])
+        identifiers = " · ".join(filter(None, (identifiers, pending)))
+    linked_controls = sorted({row["control"] for row in risk.get("tool_evidence", [])} - set(risk["controls"]))
+    if linked_controls:
+        identifiers += " · Related tool controls " + ", ".join(linked_controls)
+    expected = (f"{markdown(risk['expected'])} ({evidence_location(risk, windows, 'requirement_evidence')})"
+                if risk.get("expected") else "Confirm the applicable control requirement.")
+    qualifier = "Disputed evidence. " if risk.get("evidence_disputed") else ""
+    observation = f"{qualifier}{markdown(risk['observation'])} ({basis(risk)} · {evidence_location(risk, windows)})"
+    return (risk["gap_id"], f"{risk['id']} · {risk['scenario_id']}", identifiers,
+            observation, expected, risk["action_id"])
+
+
 def render(case, pages, results, catalog, org_controls, omissions, windows, tools, profile, risks, requests, review,
            matrix="", currency=None, *, tool_links=(), snapshot="", missing_tools=(), ciso_registration=None,
            threat_review=()):
@@ -340,19 +356,7 @@ def render(case, pages, results, catalog, org_controls, omissions, windows, tool
         out += ["| Gap | Risk / threat | Controls | What the evidence shows | What should happen | Action |",
                 "| --- | --- | --- | --- | --- | --- |"]
     for risk in risks:
-        identifiers = ", ".join([*risk["controls"], *risk["framework"]])
-        if risk.get("pending_controls"):
-            pending = "Mapping pending for " + ", ".join(risk["pending_controls"])
-            identifiers = " · ".join(filter(None, (identifiers, pending)))
-        linked_controls = sorted({row["control"] for row in risk.get("tool_evidence", [])} - set(risk["controls"]))
-        if linked_controls:
-            identifiers += " · Related tool controls " + ", ".join(linked_controls)
-        expected = (f"{markdown(risk['expected'])} ({evidence_location(risk, windows, 'requirement_evidence')})"
-                    if risk.get("expected") else "Confirm the applicable control requirement.")
-        qualifier = "Disputed evidence. " if risk.get("evidence_disputed") else ""
-        out.append(f"| {risk['gap_id']} | {risk['id']} · {risk['scenario_id']} | {identifiers} | "
-                   f"{qualifier}{markdown(risk['observation'])} ({basis(risk)} · {evidence_location(risk, windows)}) | "
-                   f"{expected} | {risk['action_id']} |")
+        out.append("| " + " | ".join(control_gap_cells(risk, windows)) + " |")
     if not risks:
         out += ["No control gap was substantiated in the evidence reviewed."]
         if requests:

@@ -2,7 +2,7 @@
 
 import re
 
-from .report import evidence_request_status, markdown
+from .report import control_gap_cells, evidence_request_status, markdown
 from .threat_review import THREAT_DESIGNER, verification_tasks
 
 
@@ -28,7 +28,7 @@ def single_row(rows, matches):
     return found[0] if len(found) == 1 else None
 
 
-def check_report_integrity(report, evidence, decision, tools):
+def check_report_integrity(report, evidence, decision, tools, *, windows):
     main, appendix = sections(report), sections(evidence)
     issues = []
     for heading in ("1. Executive Summary", "4. Risk Summary", "5. Control Gaps", "6. Threat Model"):
@@ -61,11 +61,8 @@ def check_report_integrity(report, evidence, decision, tools):
         gap_row = single_row(gaps, lambda cells: cells[0] == gap)
         if not gap_row or gap_row[1] != f"{ident} · {scenario}" or gap_row[-1] != action:
             issues.append(f"Control Gaps · Broken reference for {gap}.")
-        else:
-            qualifier = "Disputed evidence. " if risk.get("evidence_disputed") else ""
-            expected_observation = qualifier + markdown(risk["observation"]) + " ("
-            if not gap_row[3].startswith(expected_observation):
-                issues.append(f"Control Gaps · Observation differs from the assessment for {gap}.")
+        elif gap_row != tuple(cell.strip() for cell in control_gap_cells(risk, windows)):
+            issues.append(f"Control Gaps · Details differ from the assessment for {gap}.")
         threat = single_row(threats, lambda cells: cells[0] == scenario)
         if not threat or threat[1] != f"{ident} · {gap}":
             issues.append(f"Threat Model · Broken reference for {scenario}.")

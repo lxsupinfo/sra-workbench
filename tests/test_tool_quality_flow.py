@@ -306,6 +306,7 @@ class ToolQualityFlowTest(unittest.TestCase):
             ("threat-details", "aligned", "Threat Model · Details differ from the assessment for TM1."),
             ("rating", "aligned", "Risk Summary · Ratings differ from the assessment for R1."),
             ("trace", "aligned", "Control Gaps · Broken reference for G1."),
+            ("gap-details", "aligned", "Control Gaps · Details differ from the assessment for G1."),
             ("duplicate", "aligned", "Control Gaps · Broken reference for G1."),
             ("appendix", "threat-pending", "Evidence appendix · Missing tool scenario Threat 1."),
         ):
@@ -332,6 +333,11 @@ class ToolQualityFlowTest(unittest.TestCase):
                         return text.replace("| High | High | Pending |", "| High | Pending | Pending |", 1)
                     if change == "trace":
                         return text.replace("| G1 | R1 · TM1 |", "| G1 | R1 · TM9 |", 1)
+                    if change == "gap-details":
+                        original = next(line for line in text.splitlines() if line.startswith("| G1 |"))
+                        cells = original.split(" | ")
+                        cells[2], cells[4] = "AC-2", "—"
+                        return text.replace(original, " | ".join(cells), 1)
                     if change == "duplicate":
                         original = next(line for line in text.splitlines() if line.startswith("| G1 |"))
                         conflict = original.replace("| G1 | R1 · TM1 |", "| G1 | R1 · TM9 |", 1)

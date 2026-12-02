@@ -571,7 +571,7 @@ class Pipeline:
         evidence = appendix(sources["sources"], checks, self.catalog, windows, tools, requests, profile, risks,
                             retrieval=retrieval, tool_links=tool_links, snapshot=snapshot, threat_review=decision["threat_review"])
         self.update(cid, "report-check", "Checking the rendered report against the sealed assessment.")
-        integrity = check_report_integrity(report, evidence, decision, tools)
+        integrity = check_report_integrity(report, evidence, decision, tools, windows=windows)
         self.update(cid, "style-check", "Checking report and evidence appendix language with the local rules.")
         style = check_report_style(report, evidence)
         fields = {"report": report, "evidence_report": evidence, "space_id": state["space_id"], "root_id": state["root_id"],
