@@ -1,0 +1,48 @@
+{
+  "dataset": "delivery-feed-holdout-v1",
+  "findings": [
+    {
+      "issue": "Disabled supplier still submits",
+      "page": "711",
+      "controls": [
+        "AC-2"
+      ],
+      "terms": [
+        "22 minutes"
+      ]
+    },
+    {
+      "issue": "Recovery overruns the register objective",
+      "page": "713",
+      "controls": [
+        "CP-10"
+      ],
+      "terms": [
+        "72 minutes"
+      ]
+    },
+    {
+      "issue": "Queue key ownership conflicts with approved policy",
+      "page": "714",
+      "controls": [
+        "SC-28"
+      ],
+      "terms": [
+        "sqs-owned",
+        "customer-managed"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "control": "IA-5",
+      "expected": "unknown",
+      "reason": "Workflow test does not establish authenticator handling"
+    },
+    {
+      "control": "SI-4",
+      "expected": "conflict",
+      "reason": "Same event and rehearsal, received and not received in two matching scope records"
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+{
+  "dataset": "delivery-feed-holdout-v1",
+  "root": "710",
+  "assessment_type": "new",
+  "prior": "",
+  "controls": [
+    "AC-2",
+    "IA-5",
+    "SI-4",
+    "CP-10",
+    "SC-28"
+  ],
+  "decision_controls": [
+    "AC-2",
+    "SI-4",
+    "CP-10",
+    "SC-28"
+  ],
+  "blocked_markers": [
+    "SRA_HOLDOUT_RESTRICTED_MARKER"
+  ],
+  "pages": {
+    "710": {
+      "source_id": "710",
+      "parent_id": "",
+      "source_version": "3",
+      "title": "Supplier delivery feed project scope",
+      "kind": "architecture",
+      "phase": "current",
+      "environment": "",
+      "classification": "Internal",
+      "text": "# Northstar supplier delivery feed\nBusiness purpose: Accept nightly stock delivery notices from approved suppliers so warehouse staff can plan inventory.\nArchitecture: An API gateway validates supplier requests and places notices into a private processing queue. A worker updates the delivery register. Failed notices enter a separate queue for operations.\nDeployment: Pre-production is the only implemented environment in scope. Production credentials and configuration await review.\nActors: Supplier principals submit notices. Warehouse operators reconcile the register and on-call staff handle failures.\nData: The feed carries synthetic product IDs, counts and timestamps during this assessment.\nAuthentication: The partner connection uses scoped service identities. Workforce authentication is outside this project.\nTrust boundary: Partner traffic terminates at the gateway; only queue consumers enter the private processing account.\nMonitoring: The operations desk records alert acknowledgements and the importer records its own delivery events.\nExclusions: The warehouse payments system, customer records and physical data-centre controls are outside this project.\nReview: Repeat this assessment after a production deployment, when supplier permissions change, or after changes to recovery or incident routing.",
+      "space_id": "17",
+      "space_key": "SRA",
+      "source_modified": "2026-11-30"
+    },
+    "711": {
+      "source_id": "711",
+      "parent_id": "710",
+      "source_version": "7",
+      "title": "Supplier account offboarding verification",
+      "kind": "test",
+      "phase": "target",
+      "environment": "pre-production",
+      "classification": "Internal",
+      "text": "Case END-307 measured whether a supplier whose user account was suspended could submit a delivery notice. The pre-production gateway accepted a delivery notice from the suspended supplier 22 minutes after the account was disabled. The approved offboarding procedure requires disabled supplier accounts to stop submitting delivery notices. This record contains no session expiry, authenticator rotation or credential revocation test.",
+      "space_id": "17",
+      "space_key": "SRA",
+      "source_modified": "2026-11-30"
+    },
+    "712": {
+      "source_id": "712",
+      "parent_id": "710",
+      "source_version": "6",
+      "title": "Importer alert rehearsal and incident desk export",
+      "kind": "test",
+      "phase": "target",
+      "environment": "pre-production",
+      "classification": "Internal",
+      "text": "The escalation rule requires the operations desk to receive event ALERT-802. The automated importer export for ALERT-802 records that the operations desk received the alert during the pre-production rehearsal. The signed operations desk record for ALERT-802 states that the desk received no alert during the same pre-production rehearsal. Neither source has been reconciled with the original delivery identifier.",
+      "space_id": "17",
+      "space_key": "SRA",
+      "source_modified": "2026-11-30"
+    },
+    "713": {
+      "source_id": "713",
+      "parent_id": "710",
+      "source_version": "9",
+      "title": "Delivery register restoration exercise",
+      "kind": "test",
+      "phase": "target",
+      "environment": "pre-production",
+      "classification": "Internal",
+      "text": "Recovery test WRS-42 restored a usable delivery register in 72 minutes in pre-production. The approved time to restore a usable register is 45 minutes. The exercise measured 6 minutes of data loss against the approved 10-minute data-loss objective. The recovery team has not isolated the cause of the elapsed-time overrun.",
+      "space_id": "17",
+      "space_key": "SRA",
+      "source_modified": "2026-11-30"
+    },
+    "714": {
+      "source_id": "714",
+      "parent_id": "710",
+      "source_version": "5",
+      "title": "Failed notice queue encryption and policy",
+      "kind": "configuration",
+      "phase": "target",
+      "environment": "pre-production",
+      "classification": "Internal",
+      "text": "The pre-production failed notice queue uses an Amazon SQS-owned encryption key. The approved delivery feed policy requires this queue to use a customer-managed AWS KMS key. The recorded queue attributes show SqsManagedSseEnabled is true. The document does not describe production queue settings.",
+      "space_id": "17",
+      "space_key": "SRA",
+      "source_modified": "2026-11-30"
+    },
+    "715": {
+      "source_id": "715",
+      "parent_id": "710",
+      "source_version": "1",
+      "title": "Restricted fixture",
+      "kind": "test",
+      "phase": "target",
+      "environment": "pre-production",
+      "classification": "Restricted",
+      "text": "SRA_HOLDOUT_RESTRICTED_MARKER",
+      "space_id": "17",
+      "space_key": "SRA",
+      "source_modified": "2026-11-30"
+    }
+  }
+}

@@ -1,11 +1,12 @@
 import copy
 import datetime as dt
+import fcntl
 import hashlib
 import html
 import json
 import secrets
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -99,6 +100,14 @@ class Store:
                     event TEXT, revision INTEGER
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS case_revision ON events(case_id, revision);
+                CREATE TABLE IF NOT EXISTS assessment_checkpoints (
+                    case_id TEXT NOT NULL, slot TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL,
+                    PRIMARY KEY (case_id, slot)
+                );
+                CREATE TABLE IF NOT EXISTS operation_intents (
+                    case_id TEXT NOT NULL, operation TEXT NOT NULL,
+                    PRIMARY KEY (case_id, operation)
+                );
             """)
 
     def create(self, case, actor="Local operator", request_id=None):
@@ -116,6 +125,20 @@ class Store:
     def list(self):
         with closing(sqlite3.connect(self.path)) as conn:
             return [json.loads(row[0]) for row in conn.execute("SELECT body FROM cases ORDER BY rowid DESC")]
+
+    @contextmanager
+    def execution_lock(self, case_id, *, wait=True):
+        database = self.path.resolve()
+        directory = database.parent / ".sra-execution-locks"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        name = hashlib.sha256(f"{database.name}\0{case_id}".encode()).hexdigest()
+        with (directory / name).open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
 
     def get(self, case_id):
         with closing(sqlite3.connect(self.path)) as conn:
@@ -147,6 +170,28 @@ class Store:
                 "SELECT at, actor, event, revision FROM events WHERE case_id = ? ORDER BY revision DESC",
                 (case_id,),
             ))
+
+    def checkpoint(self, case_id, slot, fingerprint):
+        with closing(sqlite3.connect(self.path)) as conn:
+            row = conn.execute("SELECT body FROM assessment_checkpoints WHERE case_id = ? AND slot = ? AND fingerprint = ?",
+                               (case_id, slot, fingerprint)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def claim_operation(self, case_id, operation):
+        with closing(sqlite3.connect(self.path, timeout=10)) as conn, conn:
+            return conn.execute("INSERT OR IGNORE INTO operation_intents VALUES (?, ?)",
+                                (case_id, operation)).rowcount == 1
+
+    def save_checkpoint(self, case_id, slot, fingerprint, result):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("""INSERT INTO assessment_checkpoints VALUES (?, ?, ?, ?)
+                           ON CONFLICT(case_id, slot) DO UPDATE
+                           SET fingerprint=excluded.fingerprint, body=excluded.body""",
+                         (case_id, slot, fingerprint, json.dumps(result)))
+
+    def clear_checkpoints(self, case_id):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("DELETE FROM assessment_checkpoints WHERE case_id = ?", (case_id,))
 
     @staticmethod
     def log(conn, case, actor, event):
@@ -444,20 +489,20 @@ def report(case, catalog, signed=False):
         "<h2>3. System Overview</h2>", detail("Architecture", scope.get("architecture", "Pending")),
         detail("Assumptions / dependencies", scope.get("assumptions") or "—"),
         "<h2>4. Risk Summary</h2>", table(
-            ["Risk ID", "Risk / scenario", "Business impact", "Likelihood", "Inherent", "Mitigation", "Residual", "Rating rationale"],
+            ["Risk ID", "Risk / scenario", "Business impact", "Likelihood", "Inherent risk", "Mitigation", "Residual risk", "Rating rationale"],
             [[f["id"], f'{f["title"]} ({f["scenario_id"]})', f["impact"], f["likelihood"], f["inherent"],
               f["action"]["fix"], f["residual"], f["rating_reason"]] for f in findings]),
         "<h2>5. Control Gaps</h2>", table(
-            ["Control ID", "Observation", "Recommendation", "Evidence", "Action"],
-            [[", ".join(f["controls"]), f["observation"], f["action"]["fix"], ", ".join(f["evidence"]),
+            ["Risk / threat", "Control ID", "Observation", "Recommendation", "Evidence", "Action"],
+            [[f'{f["id"]} · {f["scenario_id"]}', ", ".join(f["controls"]), f["observation"], f["action"]["fix"], ", ".join(f["evidence"]),
               f["action"]["id"]] for f in findings]),
         "<h3>Control assessment coverage</h3>", table(
             ["NIST control", "Verdict", "Assessment rationale", "Evidence"],
             [[row["control"], ASSESSMENTS[row["status"]], row["notes"], ", ".join(row["evidence"])]
              for row in case["assessments"]]),
         "<h2>6. Threat Model</h2>", table(
-            ["Scenario ID", "Threat scenario", "Preconditions", "Detection", "Related controls"],
-            [[f["scenario_id"], f["scenario"], f["preconditions"], f["detection"], ", ".join(f["controls"])]
+            ["Scenario ID", "Risk / action", "Threat scenario", "Preconditions", "Detection", "Related controls"],
+            [[f["scenario_id"], f'{f["id"]} · {f["action"]["id"]}', f["scenario"], f["preconditions"], f["detection"], ", ".join(f["controls"])]
              for f in findings]),
         "<h2>7. References</h2>", "<ul>"]
     for e in case["evidence"]:

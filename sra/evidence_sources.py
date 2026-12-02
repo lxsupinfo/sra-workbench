@@ -4,12 +4,13 @@ import os
 import re
 from collections import deque
 
-from .core import SRAError, need
+from .core import SRAError, need, now
+from .grounding import VENDOR_REFERENCE
 
 MAX_PAGES = 18
 MAX_DEPTH = 3
 CHILD_LIMIT = 12
-KINDS = {"document", "architecture", "policy", "configuration", "test", "change", "attestation"}
+KINDS = {"document", "architecture", "policy", "configuration", "test", "change", "attestation", VENDOR_REFERENCE}
 PHASES = {"current", "target", "transition", "prior"}
 
 
@@ -121,3 +122,25 @@ def collect_pages(rovo, root, prior, *, metadata=None, discover=True):
         pages[prior_id] = with_metadata(prior, baseline=True)
 
     return [{**doc, "key": f"E{index}"} for index, doc in enumerate(pages.values(), 1)], list(dict.fromkeys(notes))
+
+
+def confirm_versions(rovo, pages):
+    """Confirm that the authorised snapshots still match the source at decision time."""
+    currency = {"checked_at": now(), "matched": 0, "changed": [], "unavailable": [], "undated": []}
+    for page in pages:
+        ident = page["source_id"]
+        try:
+            latest = rovo.page(ident)
+        except SRAError:
+            currency["unavailable"].append(ident)
+            continue
+        if latest["source_id"] != ident or space_id(latest) != space_id(page) or not permitted(latest):
+            currency["unavailable"].append(ident)
+        elif any(latest.get(key) != page.get(key) for key in ("source_version", "source_modified", "text", "parent_id")):
+            currency["changed"].append(ident)
+        else:
+            currency["matched"] += 1
+            if not latest.get("source_modified"):
+                currency["undated"].append(ident)
+    currency["checked_at"] = now()
+    return currency

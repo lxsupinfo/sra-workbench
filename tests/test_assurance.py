@@ -4,8 +4,10 @@ from unittest.mock import Mock
 from sra.assessment import evidence_windows, plan
 from sra.assurance import build_risks, review_claims
 from sra.catalog import Catalog
+from sra.automation import validate
 from sra.core import SRAError
 from sra.evidence_sources import collect_pages
+from sra.report import appendix, missing_requests, render
 
 
 QUOTE = "The pre-production role-change test logged the event but raised no alert."
@@ -26,6 +28,46 @@ def candidate(**extra):
 
 
 class AssuranceTest(unittest.TestCase):
+    def test_vendor_defaults_and_unknown_deployment_are_separated_in_the_report(self):
+        quotes = {
+            "AC-6": "By default, the controller uses a clusteradmin level role to deploy managed resources.",
+            "SC-8": "Communication with Redis is performed over plain HTTP by default.",
+            "AU-2": "Git commit history does not necessarily correlate with events that happen in a cluster.",
+        }
+        docs = [dict(page(str(i), text=quote), kind="vendor-reference", phase="current", source_modified="")
+                for i, quote in enumerate(quotes.values(), 1)]
+        windows = evidence_windows(docs)
+        material = [dict(item, kind="vendor-reference") for item in windows.values()]
+        rows = [candidate() | {"control": code, "evidence": f"E{i}", "quote": quote}
+                for i, (code, quote) in enumerate(quotes.items(), 1)]
+        catalog = Catalog()
+        checked = validate({"assessments": rows}, list(quotes), material)
+        self.assertEqual(["reference-risk", "reference-risk", "unknown"], [row["status"] for row in checked])
+        self.assertNotIn("HTTP", checked[1]["observation"])
+        self.assertIn("retention", checked[2]["verification"])
+        model = Mock()
+        model.request_json.return_value = {"reviews": [{"id": code, "verdict": "supported", "basis": "configuration",
+                                                        "environment": "production"} for code in ("AC-6", "SC-8")]}
+        secured, _, review = review_claims(model, checked, {}, windows, catalog)
+        self.assertEqual(["AC-6", "SC-8"], [r["id"] for r in model.request_json.call_args.args[1]["claims"]])
+        self.assertEqual("vendor-reference", secured[0]["basis"])
+        self.assertNotEqual("production", secured[0]["environment"])
+        self.assertEqual([], build_risks(secured, [], windows, set()))
+        requests = missing_requests(secured, set())
+        self.assertEqual(list(quotes), [row["control"] for row in requests])
+        case = {"id": "SRA-PUBLIC", "title": "Vendor review", "type": "new"}
+        draft = render(case, docs, secured, catalog, True, [], windows, [], {}, [], requests, review)
+        self.assertIn("Documented product defaults", draft)
+        self.assertIn("Evidence for product defaults", appendix(docs, secured, catalog, windows, [], requests, {}))
+
+    def test_vendor_reference_is_not_a_binding_project_requirement(self):
+        docs = [{"id": "E1", "role": "current", "text": QUOTE, "kind": "test"},
+                {"id": "E2", "role": "current", "text": PRIOR, "kind": "vendor-reference"}]
+        row = candidate(expected=PRIOR, requirement_evidence="E2", requirement_quote=PRIOR)
+        checked = validate({"assessments": [row]}, ["AU-6"], docs)[0]
+        self.assertEqual("gap", checked["status"])
+        self.assertNotIn("expected", checked)
+
     def test_an_exact_but_unrelated_quote_is_not_promoted(self):
         model = Mock()
         model.request_json.return_value = {"reviews": [{"id": "AU-6", "verdict": "insufficient",
@@ -63,6 +105,39 @@ class AssuranceTest(unittest.TestCase):
         records, _, _ = review_claims(model, [candidate()], {}, evidence_windows([doc]))
         self.assertEqual(("design", "target", "pre-production"),
                          (records[0]["basis"], records[0]["phase"], records[0]["environment"]))
+
+    def test_verified_requirement_and_treatment_are_retained_independently(self):
+        requirement = "Every high priority control event must reach the monitoring queue."
+        docs = [page("1", text=QUOTE + " " + requirement)]
+        material = [{"id": "E1", "role": "current", "text": docs[0]["text"]}]
+        proposal = candidate(expected="High priority role-change events must reach monitoring.",
+                             requirement_evidence="E1", requirement_quote=requirement,
+                             treatment={"interim": "Check new role changes each shift.",
+                                        "steps": ["Connect IAM audit events to the routing rule.", "Alert when delivery fails."],
+                                        "success": "Both replay events are acknowledged by the on-call responder.",
+                                        "owner_role": "Detection engineering"})
+        result = validate({"assessments": [proposal]}, ["AU-6"], material)
+        model = Mock()
+        good = {"id": "AU-6", "verdict": "supported", "basis": "test",
+                "expectation": "supported", "treatment": "supported"}
+        model.request_json.return_value = {"reviews": [good]}
+        secured, _, _ = review_claims(model, result, {}, evidence_windows(docs))
+        self.assertEqual("Detection engineering", secured[0]["treatment"]["owner_role"])
+        self.assertEqual(requirement, secured[0]["requirement_quote"])
+        model.request_json.return_value = {"reviews": [{**good, "expectation": "insufficient",
+            "treatment": "insufficient", "plan_request": "Obtain the event routing owner and coverage limits."}]}
+        secured, _, _ = review_claims(model, result, {}, evidence_windows(docs))
+        self.assertEqual("gap", secured[0]["status"])
+        self.assertNotIn("expected", secured[0])
+        self.assertNotIn("treatment", secured[0])
+        self.assertIn("coverage limits", secured[0]["plan_request"])
+
+    def test_reviewer_receives_verified_deployment_scope_separately(self):
+        model = Mock()
+        model.request_json.return_value = {"reviews": [{"id": "AU-6", "verdict": "supported", "basis": "test"}]}
+        scope = {"deployment": {"value": "Pre-production is in scope.", "phase": "current", "environment": ""}}
+        review_claims(model, [candidate()], {}, evidence_windows([page("1")]), Catalog(), scope=scope)
+        self.assertEqual(scope, model.request_json.call_args.args[1]["deployment_scope"])
 
     def test_shared_quote_is_one_evidence_item_and_framework_mapping(self):
         first = candidate(basis="test", environment="pre-production", phase="target")

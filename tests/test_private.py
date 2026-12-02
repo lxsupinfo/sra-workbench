@@ -17,14 +17,15 @@ class PrivateTest(unittest.TestCase):
         self.assertEqual("rovo.bridge.corp:8443", target.authority)
 
     def test_secret_data_never_reaches_model_transport(self):
-        transport = Mock(return_value={"output": {"message": {"content": [{"text": '{"assessments": []}'}]}}})
+        expected = {"assessments": [{"control": "AU-6", "status": "unknown"}]}
+        transport = Mock(return_value={"output": {"message": {"content": [{"text": json.dumps(expected)}]}}})
         model = Bedrock(transport, "approved-model")
+        controls = [{"id": "AU-6", "title": "Review audit records", "objectives": [], "suggested_evidence": ["E1"]}]
+        source = {"id": "E1", "role": "current", "kind": "test", "phase": "target", "environment": "pre-production"}
         with self.assertRaises(SRAError):
-            model.assess_documents([{"id": "AU-6"}],
-                                  [{"id":"E1","role":"current","text":"AWS_SECRET_ACCESS_KEY = example"}])
-        self.assertFalse(transport.called)
-        self.assertEqual({"assessments": []}, model.assess_documents(
-            [{"id": "AU-6"}], [{"id":"E1","role":"current","text":"Event arrived."}]))
+            model.assess_documents(controls, [{**source, "text": "AWS_SECRET_ACCESS_KEY = example"}])
+        transport.assert_not_called()
+        self.assertEqual(expected, model.assess_documents(controls, [{**source, "text": "Event arrived."}]))
         payload = json.dumps(transport.call_args.kwargs["payload"])
         self.assertIn("Event arrived.", payload)
 

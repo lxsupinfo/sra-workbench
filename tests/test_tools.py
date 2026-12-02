@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from sra.core import SRAError
+from sra.core import SRAError, Store
 from sra.tool_evidence import AssessmentTools, CisoAssistant, Guardian
 
 
@@ -13,6 +13,106 @@ GUARDIAN = "project-007"
 
 
 class ToolEvidenceTest(unittest.TestCase):
+    def test_ciso_register_after_lost_ack_only_reconciles(self):
+        endpoint = Mock(path="/api")
+        reference = "SRA-local-risk"
+        draft = {"ref_id": reference, "name": "Review tested access issue", "description": "Evidence for the local draft."}
+        matching = {**draft, "id": "row-1", "risk_assessment": ASSESSMENT}
+        assessment = {"id": ASSESSMENT, "status": "planned", "is_locked": False}
+        endpoint.request.side_effect = [
+            (assessment, {}), ({"results": []}, {}), SRAError("Response lost."),
+            (assessment, {}), ({"results": [matching]}, {}),
+        ]
+        marker = lambda task: Store(self.directory / "sra.sqlite").claim_operation("case-1", task)
+        client = CisoAssistant(endpoint, "fixture")
+        with self.assertRaises(SRAError):
+            client.register(ASSESSMENT, [draft], marker)
+        self.assertEqual([reference], client.register(ASSESSMENT, [draft], marker))
+        self.assertEqual(1, len([call for call in endpoint.request.call_args_list if call.kwargs["method"] == "POST"]))
+
+    def test_guardian_calls_native_review_for_exact_revision_and_recovers_its_receipt(self):
+        endpoint = Mock()
+        project = {"id": GUARDIAN, "revision": 3, "document": {"nodes": [], "edges": []}}
+        response = {"provider": "ollama", "model": "local-review", "jobId": "job-A",
+                    "content": '{"findings":[{"title":"Review network separation","verification":"Compare declared boundaries to the design."}]}'}
+        method = Guardian(endpoint, "fixture")
+        store = Store(self.directory / "sra.sqlite")
+        marker = lambda task: store.claim_operation("case-1", task)
+        endpoint.request.side_effect = [
+            ({"result": {"project": project}}, {}),
+            ({"result": {"configuration": {"provider": "ollama", "model": "local-review", "ready": True}}}, {}),
+            SRAError("Response lost."),
+        ]
+        with self.assertRaises(SRAError):
+            method.assess(GUARDIAN, "local-review", "case-1", marker)
+        sent = endpoint.request.call_args.kwargs["payload"]["input"]
+        self.assertEqual((GUARDIAN, 3), (sent["projectId"], sent["revision"]))
+        endpoint.request.side_effect = [
+            ({"result": {"project": project}}, {}),
+            ({"result": {"configuration": {"provider": "ollama", "model": "local-review", "ready": True}}}, {}),
+            ({"result": {"items": [{"operation": "ai.run", "state": "succeeded", "input": sent,
+                                    "result": {**response, "requestId": sent["requestId"]}}]}}, {}),
+            ({"result": {"items": []}}, {}),
+        ]
+        state, ref, _, rows = method.assess(GUARDIAN, "local-review", "case-1", marker)
+        self.assertEqual(("native-reused", "job-A"), (state, ref))
+        self.assertEqual("Review network separation", rows[0]["title"])
+        self.assertEqual({"operation": "jobs.list", "input": {}},
+                         endpoint.request.call_args_list[-2].kwargs["payload"])
+
+    def test_guardian_refuses_public_model_route(self):
+        endpoint = Mock()
+        endpoint.request.side_effect = [
+            ({"result": {"project": {"id": GUARDIAN, "revision": 3, "document": {"nodes": [], "edges": []}}}}, {}),
+            ({"result": {"configuration": {"provider": "anthropic", "model": "same-label", "ready": True}}}, {}),
+        ]
+        claim = Mock()
+        with self.assertRaisesRegex(SRAError, "loopback model"):
+            Guardian(endpoint, "fixture").assess(GUARDIAN, "same-label", "case", claim)
+        claim.assert_not_called()
+
+    def test_malformed_connector_result_cannot_satisfy_tool_completion(self):
+        connector = Mock()
+        connector.read.return_value = ("native-read", "", "No case reference.", [])
+        tools = AssessmentTools(self.directory, ciso=connector)
+        result = tools.collect("42", mapping={"ciso_assessment": ASSESSMENT})[0]
+        self.assertEqual("failed", result["state"])
+
+    def test_threat_catalog_retains_findings_beyond_general_tool_display_cap(self):
+        self.save(self.project / "threat-designer.json", {
+            "id": "native-catalog", "threat_list": {"threats": [
+                {"name": f"Design scenario {index}", "stride_category": "Spoofing" if index < 25 else "Tampering",
+                 "mitigations": ["Keep the trust boundary explicit.", "Validate the permitted identity."]}
+                for index in range(32)
+            ]}})
+        result = AssessmentTools(self.directory).collect("42")[3]
+        self.assertEqual(32, len(result["findings"]))
+        self.assertEqual("Tampering", result["findings"][-1]["category"])
+        self.assertEqual(2, len(result["findings"][-1]["mitigations"]))
+
+    def test_native_scoped_reads_continue_on_numeric_pages_and_cursors(self):
+        ciso = Mock(path="/api")
+        ciso.request.side_effect = [
+            ({"id": ASSESSMENT}, {}),
+            ({"next": "https://untrusted.invalid/next", "results": []}, {}),
+            ({"next": None, "results": [{"risk_assessment": ASSESSMENT, "ref_id": "R2", "name": "PAM gap",
+             "description": "SRA evidence: page 42 v3\nThe approved PAM role was bypassed in staging."}]}, {}),
+        ]
+        guardian = Mock()
+        guardian.request.side_effect = [
+            ({"result": {"project": {"id": GUARDIAN, "revision": 4, "document": {"nodes": [], "edges": []}}}}, {}),
+            ({"result": {"items": [], "hasMore": True, "nextCursor": 20}}, {}),
+            ({"result": {"items": [{"id": "G2", "projectId": GUARDIAN, "title": "PAM exposure"}]}}, {}),
+        ]
+        ciso_state, _, _, ciso_records = CisoAssistant(ciso, "fixture").read(ASSESSMENT)
+        guard_state, _, _, guardian_records = Guardian(guardian, "fixture").read(GUARDIAN)
+        self.assertEqual(("native-read", "native-read"), (ciso_state, guard_state))
+        self.assertEqual("42", ciso_records[0]["project_evidence"]["page"])
+        self.assertEqual("/api/risk-scenarios/", ciso.request.call_args.kwargs["path"])
+        self.assertEqual(2, ciso.request.call_args.kwargs["query"]["page"])
+        self.assertEqual(20, guardian.request.call_args.kwargs["payload"]["input"]["cursor"])
+        self.assertEqual("G2", guardian_records[0]["reference"])
+
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
