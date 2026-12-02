@@ -89,6 +89,17 @@ class ToolQualityFlowTest(unittest.TestCase):
         if mode == "threat-required":
             mapping["threat_designer"] = "native"
             mapping.pop("tool_evidence_links")
+        if mode == "threat-malformed":
+            mapping["required_tools"] = [NAMES[3]]
+            write(project / "threat-designer.json", {
+                "status": "COMPLETE", "id": "TD-08", "threat_list": {"threats": [None]},
+            })
+        if mode == "well-incomplete":
+            mapping["required_tools"] = [NAMES[2]]
+            write(project / "aws-well-architected-review.json", {
+                "schema_version": "1.4", "run_id": "WA-08", "review_mode": "pillar-scoped",
+                "coverage_audit": {}, "findings": [],
+            })
         if mode == "actions":
             mapping.update(ciso_register_drafts=True, guardian_review_model="fixture-loopback")
             ciso_reads = iter(ciso.request.side_effect)
@@ -291,8 +302,11 @@ class ToolQualityFlowTest(unittest.TestCase):
             ("control", "threat-pending", "Control Gaps · Missing evidence request Q1 for CP-10."),
             ("status", "threat-pending", "Control Gaps · Status differs from the assessment for Q1."),
             ("threat", "threat-pending", "Threat Model · Missing conditions or safeguards for V1."),
+            ("safeguard", "threat-pending", "Threat Model · Conditions or safeguards differ from the assessment for V1."),
+            ("threat-details", "aligned", "Threat Model · Details differ from the assessment for TM1."),
             ("rating", "aligned", "Risk Summary · Ratings differ from the assessment for R1."),
             ("trace", "aligned", "Control Gaps · Broken reference for G1."),
+            ("duplicate", "aligned", "Control Gaps · Broken reference for G1."),
             ("appendix", "threat-pending", "Evidence appendix · Missing tool scenario Threat 1."),
         ):
             with self.subTest(change=change), TemporaryDirectory() as directory, patch.dict(
@@ -307,10 +321,21 @@ class ToolQualityFlowTest(unittest.TestCase):
                         return text.replace(
                             "Verify that the recovery procedure and backups restore the service within approved time and data-loss objectives.",
                             "—", 1)
+                    if change == "safeguard":
+                        return text.replace(
+                            "Verify that the recovery procedure and backups restore the service within approved time and data-loss objectives.",
+                            "No recovery test is required.", 1)
+                    if change == "threat-details":
+                        original = next(line for line in text.splitlines() if line.startswith("| TM1 | R1 · G1 |"))
+                        return text.replace(original, "| TM1 | R1 · G1 | Unrelated event. | — | — |", 1)
                     if change == "rating":
                         return text.replace("| High | High | Pending |", "| High | Pending | Pending |", 1)
                     if change == "trace":
                         return text.replace("| G1 | R1 · TM1 |", "| G1 | R1 · TM9 |", 1)
+                    if change == "duplicate":
+                        original = next(line for line in text.splitlines() if line.startswith("| G1 |"))
+                        conflict = original.replace("| G1 | R1 · TM1 |", "| G1 | R1 · TM9 |", 1)
+                        return text.replace(original, conflict + "\n" + original, 1)
                     return text
 
                 def changed_appendix(*args, **kwargs):
@@ -335,3 +360,14 @@ class ToolQualityFlowTest(unittest.TestCase):
         self.assertEqual([NAMES[3]], job["incomplete_required_tools"])
         self.assertEqual(["native-read", "native-read", "imported", "failed"], [row["state"] for row in job["tools"]])
         rovo.create_report.assert_not_called()
+
+    def test_required_import_needs_valid_records_and_explicit_coverage(self):
+        for mode, tool, state in (("threat-malformed", NAMES[3], "failed"),
+                                  ("well-incomplete", NAMES[2], "imported-partial")):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory, patch.dict(
+                    "os.environ", {"SRA_CONTROL_IDS": "CP-10", "SRA_ROVO_AI_CLASSES": "Internal"}, clear=True):
+                job, rovo = self.execute(directory, mode)
+                self.assertEqual("review-needed", job["stage"])
+                self.assertEqual([tool], job["incomplete_required_tools"])
+                self.assertEqual(state, job["tools"][NAMES.index(tool)]["state"])
+                rovo.create_report.assert_not_called()

@@ -209,7 +209,8 @@ class Pipeline:
             return
         pending_cases = []
         for case in store.list():
-            if case.get("job", {}).get("stage") not in ACTIVE:
+            job = case.get("job", {})
+            if job.get("stage") not in ACTIVE and not job.get("resume_on_startup"):
                 continue
             cid = case["id"]
             with store.execution_lock(cid, wait=False) as available:
@@ -217,16 +218,19 @@ class Pipeline:
                     continue
                 job = store.get(cid).get("job", {})
                 if job.get("stage") not in ACTIVE:
+                    if job.get("resume_on_startup"):
+                        pending_cases.append(cid)
                     continue
                 pending = job["write_attempted"]
                 self.update(cid, "uncertain" if pending else "failed",
                             "Previous write stopped. The existing report will be checked when the connector is available."
-                            if pending else "Previous run stopped. Completed model batches can be reused.")
+                            if pending else "Previous run stopped. Completed model batches can be reused.",
+                            resume_on_startup=True)
                 pending_cases.append(cid)
         if self.enabled:
             for cid in pending_cases:
                 try:
-                    self.schedule(cid)
+                    self.schedule(cid, recovering=True)
                 except SRAError:
                     if store.get(cid)["job"]["stage"] not in ACTIVE | {"ready", "published"}:
                         raise
@@ -245,16 +249,19 @@ class Pipeline:
                 return "automated_sra_" + stage
             return self.store.edit(case_id, case["revision"], "SRA workflow", apply)
 
-    def schedule(self, cid):
+    def schedule(self, cid, *, recovering=False):
         need(self.enabled, "Configure approved private Rovo and Bedrock connectors to run an assessment.")
         dispatch = token_hex(12)
         with self.store.execution_lock(cid, wait=False) as available, self.lock:
             need(available, "This assessment is already running.")
             case = self.store.get(cid)
+            if recovering and not case["job"].get("resume_on_startup"):
+                return
             need(case["job"]["stage"] not in ACTIVE, "This assessment is already running.")
             need(case["job"]["stage"] != "published", "The report is already published.")
             def queue(current):
                 job = current["job"]
+                job.pop("resume_on_startup", None)
                 if not job["write_attempted"]:
                     job.update(report="", evidence_report="", assessment={}, hub_snapshot="", tools=[], report_style={},
                                report_integrity={})

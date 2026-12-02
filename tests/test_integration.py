@@ -130,6 +130,9 @@ class FlowTest(unittest.TestCase):
             def interrupted(current):
                 current["job"]["stage"] = "assessing"
             first.store.edit(cid, case["revision"], "test", interrupted)
+            disabled = Workbench(Path(temp) / "app.sqlite")
+            self.addCleanup(disabled.flow.pool.shutdown)
+            self.assertEqual("failed", disabled.store.get(cid)["job"]["stage"])
             model.allow_failure = False
             second = Workbench(Path(temp) / "app.sqlite", rovo=rovo, bedrock=model, parent="99")
             self.addCleanup(second.flow.pool.shutdown)

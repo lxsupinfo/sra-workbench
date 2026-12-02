@@ -249,14 +249,14 @@ def well_architected(value):
          and mode in ("full", "quick", "pillar-scoped"), "Invalid AWS Well-Architected structured export.")
     rows = []
     for row in findings:
-        if not isinstance(row, dict):
-            continue
+        title = row.get("title") if isinstance(row, dict) else None
+        need(isinstance(title, str) and title.strip(), "The Well-Architected export contains an invalid finding.")
         refs = row.get("bp_ids") or []
         refs = [bp for bp in refs if isinstance(bp, str) and re.fullmatch(r"[A-Z]{2,4}\d{2}-BP\d{2}", bp)] if isinstance(refs, list) else []
         reference = ", ".join(filter(None, [clean(row.get("finding_id"), 40), *refs[:4]]))
-        rows.append(finding(row.get("title"), reference=reference, detail=row.get("impact"), action=row.get("recommendation"),
+        rows.append(finding(title, reference=reference, detail=row.get("impact"), action=row.get("recommendation"),
                             project_evidence=row.get("project_evidence")))
-    state = "imported-partial" if audit.get("complete") is False else "imported"
+    state = "imported" if audit.get("complete") is True else "imported-partial"
     return state, ident, f"Imported {mode} review. Coverage is limited to the supplied review.", rows
 
 
@@ -268,14 +268,14 @@ def threat_designer(value):
          "Expected a completed AWS Threat Designer CLI export.")
     out = []
     for index, row in enumerate(rows, 1):
-        if not isinstance(row, dict):
-            continue
+        title = row.get("name") if isinstance(row, dict) else None
+        need(isinstance(title, str) and title.strip(), "The Threat Designer export contains an invalid scenario.")
         category = clean(row.get("stride_category"), 35)
         target = clean(row.get("target"), 140)
         tags = " · ".join(filter(None, (category, target)))
         mitigation = row.get("mitigations")
         safeguards = list(dict.fromkeys(filter(None, (clean(item) for item in mitigation[:5])))) if isinstance(mitigation, list) else []
-        record = finding(row.get("name"), reference=f"Threat {index}", detail=tags, action=next(iter(safeguards), ""))
+        record = finding(title, reference=f"Threat {index}", detail=tags, action=next(iter(safeguards), ""))
         out.append({**record, "category": category, "target": target, "mitigations": safeguards})
     return "imported", ident, "Imported design threat scenarios. Verify against the current architecture.", out
 
