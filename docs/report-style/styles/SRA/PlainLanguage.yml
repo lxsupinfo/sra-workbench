@@ -1,0 +1,18 @@
+extends: existence
+message: "Make '%s' concrete. Name the specific system, action or effect."
+level: warning
+ignorecase: true
+tokens:
+  - 'in today.s evolving threat landscape'
+  - 'robust security posture'
+  - 'holistic approach'
+  - 'comprehensive and effective'
+  - 'it is important to note that'
+  - 'plays a pivotal role'
+  - 'in order to'
+  - 'best.in.class'
+  - 'leverage synergies'
+  - 'seamlessly'
+  - 'resolve the material evidence requests below'
+  - 'project evidence requested'
+  - 'review pending evidence and scope'

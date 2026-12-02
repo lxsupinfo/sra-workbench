@@ -1,0 +1,4 @@
+# Optional development dependencies. The offline application needs neither.
+hypothesis==6.170.27
+boto3==1.44.16
+jsonschema==4.26.0

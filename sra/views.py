@@ -1,3 +1,4 @@
+import re
 from html import escape
 from urllib.parse import urlsplit
 from .automation import ACTIVE, LABELS
@@ -82,16 +83,44 @@ def project(case, csrf, pipeline, message="", error=False):
     if job["source_count"]:
         out.append(f'<p>{job["source_count"]} source pages · {job["gap_count"]} candidate gaps · '
                    f'{job["unknown_count"]} controls awaiting evidence</p>')
+    recorded = job.get("checkpoints", {})
+    if recorded.get("reused"):
+        out.append(f'<p>{esc(recorded["reused"])} completed checkpoints reused during this run.</p>')
     if job["error"]:
         out.append(f'<p class="notice error">{esc(job["error"])}</p>')
+    integrity = job.get("report_integrity", {})
+    if job["report"] and integrity.get("state") == "passed":
+        out.append("<p>Report completeness check passed.</p>")
+    elif integrity.get("state") == "failed":
+        out.append('<ul class="clean-list">')
+        out.extend(f'<li>{esc(issue)}</li>' for issue in integrity["issues"])
+        out.append("</ul>")
+    style = job.get("report_style")
+    if style and style.get("state") != "not-configured":
+        description = {"clean": "Checked. No configured wording rules were triggered.",
+                       "flagged": f'{style.get("alert_count", 0)} wording alerts to review.',
+                       "unavailable": "The configured checker did not complete."}
+        out.append(f'<p>Vale wording check · {esc(description.get(style.get("state"), "Pending"))}</p>')
     if job["report"]:
-        out.append(link("View report", f'/case/{case["id"]}/report', "button primary"))
+        label_text = "View held draft" if integrity.get("state") == "failed" else "View report"
+        out.append(link(label_text, f'/case/{case["id"]}/report', "button primary"))
+    if job.get("evidence_report"):
+        out.append(link("View evidence appendix", f'/case/{case["id"]}/evidence', "button outline"))
     if job["url"] and urlsplit(job["url"]).scheme == "https":
         out.append(link("Open report in Confluence", job["url"], "button outline"))
-    if status in {"new", "failed", "uncertain"} and pipeline.enabled:
-        text = {"new": "Run SRA", "failed": "Run again", "uncertain": "Check for the existing Confluence page"}[status]
+    if status in {"new", "failed", "uncertain", "review-needed", "ready"} and pipeline.enabled:
+        text = {"new": "Run SRA", "failed": "Run again", "review-needed": "Resume assessment",
+                "uncertain": "Check for the existing Confluence page", "ready": "Refresh with latest evidence"}[status]
         out += [f'<form class="fields" method="post" action="/case/{case["id"]}/run">',
                 hidden("csrf",csrf), button(text), "</form>"]
+    if job.get("tools"):
+        out.append('<h3>Assessment tools</h3><div class="table-wrap"><table><thead><tr><th>Tool</th><th>Result</th><th>Records</th></tr></thead><tbody>')
+        for tool in job["tools"]:
+            timing = f' · {tool["elapsed_ms"]} ms' if type(tool.get("elapsed_ms")) is int else ""
+            attempt = f' · Attempt {tool["attempt"]}' if tool.get("attempt", 0) > 1 else ""
+            out.append(f'<tr><td>{esc(tool["name"])}</td><td>{esc(tool["state"])}{timing}{attempt}<br>'
+                       f'<small>{esc(tool["detail"])}</small></td><td>{tool["count"]}</td></tr>')
+        out.append('</tbody></table></div>')
     if job["events"]:
         out.append('<h3>Activity</h3><ol class="clean-list">')
         for item in reversed(job["events"]):
@@ -101,24 +130,27 @@ def project(case, csrf, pipeline, message="", error=False):
     return layout(case["title"], "".join(out), csrf=csrf, refresh=status in ACTIVE, message=message, error=error)
 
 
-def report(case, csrf):
-    out = [link("Back to assessment", f'/case/{case["id"]}', "button outline"), '<section class="panel report">']
+def report(case, csrf, *, evidence=False):
+    target = f'/case/{case["id"]}'
+    out = [link("Back to assessment", target, "button outline")]
+    if case["job"].get("evidence_report"):
+        out.append(link("View report" if evidence else "View evidence appendix", target + ("/report" if evidence else "/evidence"), "button outline"))
+    out.append('<section class="panel report">')
     rows = []
     def flush():
         if not rows:
             return
-        out.append('<div class="table-wrap"><table>')
-        for index, cells in enumerate(rows):
+        headers = "".join(f'<th scope="col">{inline(cell)}</th>' for cell in rows[0])
+        out.append(f'<div class="table-wrap"><table><thead><tr>{headers}</tr></thead><tbody>')
+        for cells in rows[1:]:
             if all(text.replace("-", "").replace(":", "").strip() == "" for text in cells):
                 continue
-            tag = "th" if index == 0 else "td"
-            out.append("<tr>" + "".join(f"<{tag}>{esc(unescape_md(c))}</{tag}>" for c in cells) + "</tr>")
-        out.append("</table></div>")
+            out.append("<tr>" + "".join(f"<td>{inline(cell)}</td>" for cell in cells) + "</tr>")
+        out.append("</tbody></table></div>")
         rows.clear()
-    for line in case["job"]["report"].splitlines():
+    for line in case["job"]["evidence_report" if evidence else "report"].splitlines():
         if line.startswith("|"):
             # Cells are generated by the workbench. Escaped separators are preserved.
-            import re
             rows.append([v.strip() for v in re.split(r"(?<!\\)\|", line.strip("|"))])
             continue
         flush()
@@ -128,13 +160,23 @@ def report(case, csrf):
             out.append(f"<h2>{esc(unescape_md(line[3:]))}</h2>")
         elif line.startswith("### "):
             out.append(f"<h3>{esc(unescape_md(line[4:]))}</h3>")
+        elif line.startswith("#### "):
+            out.append(f"<h4>{esc(unescape_md(line[5:]))}</h4>")
         elif line:
-            out.append(f"<p>{esc(unescape_md(line))}</p>")
+            out.append(f"<p>{inline(line)}</p>")
     flush()
     return layout("Assessment report", "".join(out) + "</section>", csrf=csrf)
 
 
+def inline(value):
+    tokens = re.split(r"(\[[^\[\]\r\n]+\]\(https://[A-Za-z0-9.:-]+/[A-Za-z0-9_./?=\-%]+\))", value)
+    out = []
+    for item in tokens:
+        link_parts = re.fullmatch(r"\[([^\[\]]+)\]\((https://[A-Za-z0-9.:-]+/[A-Za-z0-9_./?=\-%]+)\)", item)
+        out.append(link(unescape_md(link_parts[1]), link_parts[2]) if link_parts else esc(unescape_md(item)))
+    return "".join(out)
+
+
 def unescape_md(value):
-    import re
     from html import unescape
     return unescape(re.sub(r"\\([^A-Za-z0-9 ])", r"\1", value.replace("**", "")))

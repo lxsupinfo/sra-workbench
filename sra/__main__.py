@@ -37,7 +37,7 @@ def ensure_access_code(directory):
 
 
 class Workbench:
-    def __init__(self, db, *, rovo=None, bedrock=None, parent=None):
+    def __init__(self, db, *, rovo=None, bedrock=None, parent=None, tools=None):
         self.catalog = Catalog()
         self.store = Store(db)
         self.csrf = secrets.token_urlsafe(32)
@@ -47,6 +47,7 @@ class Workbench:
             self.store, self.catalog, rovo or Rovo.configured(), bedrock or Bedrock.configured(),
             parent=os.environ.get("SRA_ROVO_WRITE_PARENT", "") if parent is None else parent,
             read_children=os.environ.get("SRA_ROVO_READ_CHILDREN", "1") == "1",
+            tools=tools,
         )
 
     def create_project(self, data):
@@ -128,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/":
             self.overview()
         else:
-            match = re.fullmatch(r"/case/(SRA-[0-9A-F]{8})(/report)?", path)
+            match = re.fullmatch(r"/case/(SRA-[0-9A-F]{8})(/report|/evidence)?", path)
             if not match:
                 self.send(404, "Page not found.")
                 return
@@ -136,8 +137,9 @@ class Handler(BaseHTTPRequestHandler):
                 case = self.app.store.get(match[1])
                 need("job" in case, "Assessment not found.")
                 if match[2]:
-                    need(bool(case["job"]["report"]), "This report is not ready.")
-                    self.send(200, views.report(case, self.app.csrf))
+                    appx = match[2] == "/evidence"
+                    need(bool(case["job"].get("evidence_report" if appx else "report")), "This report is not ready.")
+                    self.send(200, views.report(case, self.app.csrf, evidence=appx))
                 else:
                     self.send(200, views.project(case, self.app.csrf, self.app.flow))
             except SRAError as e:
@@ -226,12 +228,16 @@ def main():
     web.add_argument("--browser-port", type=int, default=0)
     web.add_argument("--container", action="store_true")
     commands.add_parser("access-code")
+    commands.add_parser("aws-docs", help="Serve public AWS framework documents to the isolated workbench.")
     doctor = commands.add_parser("doctor", help="Check configured private SRA connectors without writing a page.")
     doctor.add_argument("--project-page", required=True, help="A page ID or canonical URL in an approved space.")
     args = parser.parse_args()
     try:
         if args.command == "access-code":
             print(ensure_access_code(args.db.parent))
+        elif args.command == "aws-docs":
+            from .wa_docs import serve as serve_public_docs
+            serve_public_docs()
         elif args.command == "doctor":
             rows = check_connectors(Rovo.configured(), Bedrock.configured(), args.project_page,
                                     parent=os.environ.get("SRA_ROVO_WRITE_PARENT", ""))

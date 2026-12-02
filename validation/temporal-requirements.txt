@@ -1,0 +1,2 @@
+# The standard workbench does not require Temporal.
+temporalio==1.37.0

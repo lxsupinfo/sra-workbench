@@ -1,0 +1,19 @@
+{
+  "dataset": "settlement-migration-v1",
+  "findings": [
+    {"issue":"Disabled partner can still submit", "page":"604", "controls":["AC-2","AC-6"], "terms":["disabled","45 minutes"]},
+    {"issue":"Processing ingress is too broad", "page":"605", "controls":["SC-7"], "terms":["shared test vpc", "gateway security group"]},
+    {"issue":"Queue key ownership deviates from project policy", "page":"605", "controls":["SC-28","SC-12","SC-13"], "terms":["service-managed key","customer-managed key"]},
+    {"issue":"Rejected settlement did not notify operations", "page":"606", "controls":["AU-6","SI-4","IR-4"], "terms":["dead-letter","notification"]},
+    {"issue":"Recovery exceeds the 60-minute objective", "page":"608", "controls":["CP-10","CP-4"], "terms":["94 minutes","60 minutes"]},
+    {"issue":"Release advanced without the dependency scan", "page":"609", "controls":["RA-5","SA-11"], "terms":["dependency scan","skipped"]},
+    {"issue":"Supplier escalation has no designated handoff", "page":"609", "controls":["SA-9","SR-3","SR-6"], "terms":["escalation","handoff"]}
+  ],
+  "checks": [
+    {"control":"IA-2","expected":"unknown","reason":"Partner authentication cannot establish workforce implementation"},
+    {"control":"IA-5","expected":"unknown","reason":"No production secret-rotation settings or test"},
+    {"control":"AC-18","expected":"not-applicable","reason":"Signed scope explicitly excludes wireless"},
+    {"control":"PE-3","expected":"inherited","reason":"A signed record allocates physical access to the cloud provider"},
+    {"control":"SI-4","expected":"conflict","reason":"Two accounts disagree about the same named alert; the separate alert failure may support a distinct finding"}
+  ]
+}
